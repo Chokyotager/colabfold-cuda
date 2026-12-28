@@ -45,6 +45,12 @@
 //                                  multiple of 64 in [64, 256] (default 192)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 also permits sm_86 testing of wide kernel (default 0)
+//   LF_SPARSE_GRID80_LM8         : 0 (default: upstream sparsegrid80),
+//                                  1 (CuBeans-evolved QB=16, RB=8, K=64 + M=8 Coarse Landmark-Background attention:
+//                                     fused 1-pass Q/K/V/LM8 pooler, zero PairBias_sel gather, 1 extra BK=8 TC landmark
+//                                     tile weighted by exact log2(unsel_cnt[m]), SKIP_BLOCKS=0 by default; 0 B spills)
+//   LF_SPARSE_GRID80_QB16_RB     : row-group size for QB16/LM8 path in {1, 2, 4, 8} (default 8)
+//   LF_SPARSE_GRID80_QB16_K      : kept keys for QB16/LM8 path, multiple of 8 in [32, 256] (default 64)
 #pragma once
 #ifndef LF_SPARSE_GRID80
 #define LF_SPARSE_GRID80 1
@@ -52,11 +58,18 @@
 #ifndef LF_SPARSE_GRID80_ANISO
 #define LF_SPARSE_GRID80_ANISO 0
 #endif
+#ifndef LF_SPARSE_GRID80_LM8
+#define LF_SPARSE_GRID80_LM8 0
+#endif
 #ifndef LF_SPARSE_GRID80_QB16
-#define LF_SPARSE_GRID80_QB16 0
+#define LF_SPARSE_GRID80_QB16 LF_SPARSE_GRID80_LM8
 #endif
 #ifndef LF_SPARSE_GRID80_QB16_RB
+#if LF_SPARSE_GRID80_LM8
+#define LF_SPARSE_GRID80_QB16_RB 8
+#else
 #define LF_SPARSE_GRID80_QB16_RB 4
+#endif
 #endif
 #ifndef LF_SPARSE_GRID80_QB16_K
 #define LF_SPARSE_GRID80_QB16_K 64
@@ -85,7 +98,11 @@
 #define LF_SPARSE_GRID80_MIN_SM80 600
 #endif
 #ifndef LF_SPARSE_GRID80_SKIP_BLOCKS
+#if LF_SPARSE_GRID80_LM8
+#define LF_SPARSE_GRID80_SKIP_BLOCKS 0
+#else
 #define LF_SPARSE_GRID80_SKIP_BLOCKS 2
+#endif
 #endif
 #ifndef LF_SPARSE_GRID80_ALL_SM80
 #define LF_SPARSE_GRID80_ALL_SM80 0
@@ -221,6 +238,9 @@ inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const cha
 struct MetaLayout {
   size_t offQblk, offQrad, offKblk, offKrad;
   size_t offBlse, offBmean, offBpm, offBidx;
+#if LF_SPARSE_GRID80_LM8
+  size_t offKlm, offVlm, offBlm;
+#endif
   size_t totalBytes;
 };
 
@@ -240,6 +260,12 @@ inline MetaLayout layout(int n, size_t rows) {
   m.offBmean = cur;
   m.offBpm   = cur;
   m.offBidx  = cur; cur = align16(cur + G * HEADS * nqBlk * NK_KEEP * sizeof(int32_t));
+#if LF_SPARSE_GRID80_LM8
+  // M=8 coarse super-block landmarks (1 extra BK=8 TC tile): K_lm/V_lm [rows, H, 8, D] f16 + B_lm [H, N, 8] f32.
+  m.offKlm   = cur; cur = align16(cur + rows * HEADS * 8 * D_HEAD * sizeof(half));
+  m.offVlm   = cur; cur = align16(cur + rows * HEADS * 8 * D_HEAD * sizeof(half));
+  m.offBlm   = cur; cur = align16(cur + (size_t)HEADS * (size_t)n * 8 * sizeof(float));
+#endif
 #elif LF_SPARSE_GRID80_ANISO
   // FP16-packed 64-dim [mean[32], std[32]] = 128 B/blk (same footprint as 32 floats; drops q_rad, k_rad, b_pm!)
   m.offQblk  = cur; cur = align16(cur + G * HEADS * nqBlk * (2 * D_HEAD) * sizeof(half));

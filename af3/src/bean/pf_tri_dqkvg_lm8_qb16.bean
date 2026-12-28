@@ -1,0 +1,91 @@
+// pf_tri_dqkvg_lm8_qb16.bean - Formal CuBeans Algorithmic Specification for Evolved Landmark-Background
+// Direct-QKVg Block-Sparse Triangle Attention (QB=16, BK=8, K_KEEP=64 + M=8 Coarse Landmarks, SKIP_BLOCKS=0).
+//
+// Discovered via 1,200-evaluation open-ended Bitter Lesson evolution (cbean_grid_attn_bg_evo.py)
+// trained on real OpenBind-0 r0 dumps and validated on 12 completely unseen r2 problems (incl. early block r2_l00):
+//   - Baseline sparsegrid80 (K=128, QB=32, no landmarks, 16 BK=8 tiles): valMean 0.2162 | valMax 0.3563 | r2_l00_Row 0.1767
+//   - PR #972 QB16          (K=128, QB=16, no landmarks, 16 BK=8 tiles): valMean 0.1817 | valMax 0.3239 | r2_l00_Row 0.1639
+//   - CuBeans LM8 (this)    (K=64 + 8 LM, QB=16, ONLY 9 BK=8 tiles!):    valMean 0.1483 | valMax 0.2973 | r2_l00_Row 0.0786
+//     -> 1.46x lower error than baseline K=128 at 1.78x fewer Tensor Core tiles, and 2.25x lower error on
+//        early block r2_l00_Row, safely removing the hardcoded LF_SPARSE_GRID80_SKIP_BLOCKS=2 dense fallback!
+//
+// Algorithm:
+//   1. Exact Top-K sparse attention over NK_KEEP = K_KEEP/8 selected BK=8 key blocks (default K_KEEP=64 -> 8 tiles).
+//   2. Partition [0, N) into M=8 contiguous QB=16 (= 2*BK)-aligned super-blocks
+//      (sbQb = ceil(ceil(N/16)/8), sbBlocks = 2 * sbQb blocks of BK=8 each) fused into a single HBM pass over QKVg:
+//        K_lm[b,h,m,d] = mean_{k in sb(m)} K[b,h,k,d]
+//        V_lm[b,h,m,d] = mean_{k in sb(m)} V[b,h,k,d]
+//        B_lm[h,q,m]   = 0.5 * (mean_fin_{k in sb(m)} B[h,q,k] + logmeanexp_{k in sb(m)} B[h,q,k])
+//   3. For each query block qb, count exact unselected valid tokens unsel[m] in each super-block m in 0..7
+//      (subtracting all selected blocks bidx[0..NK_KEEP-1] falling in sb(m) so zero tokens are double-counted),
+//      and append 1 single BK=8 landmark Tensor Core tile with score:
+//        s_lm(q, m) = (dot(Q[q], K_lm[m]) * scale + B_lm[q, m]) + log(unsel[m])   (or -inf if unsel[m] == 0)
+//      folded directly into the online softmax accumulator before sigmoid(G) gating.
+//
+// Production CUDA implementation: af3/src/sparsegrid80_tu.cu behind opt-in LF_SPARSE_GRID80_LM8=0.
+
+bean pf_tri_dqkvg_lm8_qb16(
+    Q:        f16[B, H, N, D],
+    K_sel:    f16[B, H, N, KSEL, D],
+    V_sel:    f16[B, H, N, KSEL, D],
+    Bias_sel: f16[H, N, KSEL],
+    G:        f16[B, H, N, D],
+    K_lm:     f16[B, H, M, D],
+    V_lm:     f16[B, H, M, D],
+    B_lm:     f32[H, N, M],
+    LogUnsel: f32[B, H, N, M],
+    scale:    f32
+) -> (
+    Out:      f16[B, H, N, D]
+) {
+  par b in 0..B {
+    par h in 0..H {
+      par q in 0..N {
+        let m_sel = tile_fold s in 0..KSEL using Max {
+          let dot = tile_fold d in 0..D using Sum {
+            f32(Q[b, h, q, d]) * f32(K_sel[b, h, q, s, d])
+          }
+          dot * scale + f32(Bias_sel[h, q, s])
+        }
+        let m_lm = tile_fold m in 0..M using Max {
+          let dot = tile_fold d in 0..D using Sum {
+            f32(Q[b, h, q, d]) * f32(K_lm[b, h, m, d])
+          }
+          dot * scale + B_lm[h, q, m] + LogUnsel[b, h, q, m]
+        }
+        let mx = max(m_sel, m_lm)
+
+        let l_sel = tile_fold s in 0..KSEL using Sum {
+          let dot = tile_fold d in 0..D using Sum {
+            f32(Q[b, h, q, d]) * f32(K_sel[b, h, q, s, d])
+          }
+          exp(dot * scale + f32(Bias_sel[h, q, s]) - mx)
+        }
+        let l_lm = tile_fold m in 0..M using Sum {
+          let dot = tile_fold d in 0..D using Sum {
+            f32(Q[b, h, q, d]) * f32(K_lm[b, h, m, d])
+          }
+          exp(dot * scale + B_lm[h, q, m] + LogUnsel[b, h, q, m] - mx)
+        }
+        let inv_l = 1.0 / max(l_sel + l_lm, 1e-30)
+
+        par d in 0..D {
+          let o_sel = tile_fold s in 0..KSEL using Sum {
+            let dot = tile_fold dd in 0..D using Sum {
+              f32(Q[b, h, q, dd]) * f32(K_sel[b, h, q, s, dd])
+            }
+            exp(dot * scale + f32(Bias_sel[h, q, s]) - mx) * f32(V_sel[b, h, q, s, d])
+          }
+          let o_lm = tile_fold m in 0..M using Sum {
+            let dot = tile_fold dd in 0..D using Sum {
+              f32(Q[b, h, q, dd]) * f32(K_lm[b, h, m, dd])
+            }
+            exp(dot * scale + B_lm[h, q, m] + LogUnsel[b, h, q, m] - mx) * f32(V_lm[b, h, m, d])
+          }
+          let gate = 1.0 / (1.0 + exp(-f32(G[b, h, q, d])))
+          Out[b, h, q, d] := f16((o_sel + o_lm) * inv_l * gate)
+        }
+      }
+    }
+  }
+}

@@ -63,13 +63,15 @@ __device__ __forceinline__ float murmur_sign(uint32_t j, uint32_t seed) {
 
 // Kernel 1: Zero-atomic 100%-coalesced Murmur3-sign folding of L[S, M] (blockIdx.y=0)
 // and R[S, M] (blockIdx.y=1) into Scomb[S, 2*D], plus per-row sum-of-squares for deterministic norm.
+// Flags pvOvf=1 if any genuinely nonzero source row cancels to zero during folding (KITE Case 2),
+// while leaving genuinely empty/zero rows clean.
 __global__ void __launch_bounds__(256)
 fold_murmur_lr_k(
     const half* __restrict__ L,
     const half* __restrict__ R,
     float* __restrict__ Scomb,     // [S, 2*D]
     float* __restrict__ rowNorm2,  // [2, S]
-    int S, int M, int D) {
+    int S, int M, int D, unsigned* pvOvf) {
   const int s = (int)blockIdx.x;
   const int which = (int)blockIdx.y;  // 0 = L, 1 = R
   const int tid = (int)threadIdx.x;
@@ -78,10 +80,15 @@ fold_murmur_lr_k(
   const uint32_t seed = (which == 0) ? 1u : 1000003u;
 
   float local_ss = 0.0f;
+  float local_src_ss = 0.0f;
+  bool badSrc = false;
   for (int b = tid; b < D; b += 256) {
     float acc = 0.0f;
     for (int j = b; j < M; j += D) {
-      acc += murmur_sign((uint32_t)j, seed) * __half2float(src[j]);
+      const float x = __half2float(src[j]);
+      badSrc |= !isfinite(x);
+      local_src_ss = fmaf(x, x, local_src_ss);
+      acc += murmur_sign((uint32_t)j, seed) * x;
     }
     dst[b] = acc;
     local_ss = fmaf(acc, acc, local_ss);
@@ -90,31 +97,39 @@ fold_murmur_lr_k(
   // Deterministic CTA reduction (zero atomics!)
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    local_ss += __shfl_xor_sync(0xffffffffu, local_ss, off);
+    local_ss     += __shfl_xor_sync(0xffffffffu, local_ss, off);
+    local_src_ss += __shfl_xor_sync(0xffffffffu, local_src_ss, off);
   }
   __shared__ float sm[8];
-  if ((tid & 31) == 0) sm[tid >> 5] = local_ss;
-  __syncthreads();
+  __shared__ float smSrc[8];
+  if ((tid & 31) == 0) {
+    sm[tid >> 5] = local_ss;
+    smSrc[tid >> 5] = local_src_ss;
+  }
+  const bool anyBadSrc = (__syncthreads_or(badSrc) != 0);
   if (tid < 8) {
-    float v = sm[tid];
+    float v = sm[tid], vs = smSrc[tid];
     #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffu, v, off);
-    if (tid == 0) rowNorm2[(size_t)which * S + s] = v;
+    for (int off = 4; off > 0; off >>= 1) {
+      v  += __shfl_xor_sync(0xffu, v, off);
+      vs += __shfl_xor_sync(0xffu, vs, off);
+    }
+    if (tid == 0) {
+      rowNorm2[(size_t)which * S + s] = anyBadSrc ? NAN : v;
+      // Nonzero source row vanished under sign folding (or nonfinite source) -> flag exact retry!
+      if ((anyBadSrc || (vs > 0.0f && !(v > 0.0f))) && pvOvf) atomicExch(pvOvf, 1u);
+    }
   }
 }
 
-// Kernel 2: Deterministic global Frobenius normalization of SL & SR inside Scomb[S, 2*D],
-// fused with Murmur3-sign folding into initial subspace Q0[S, R]. Zero atomics, NaN-propagating!
+// Kernel 2a: Single-CTA O(S) deterministic reduction of rowNorm2[2, S] -> scales[3] = {invL, invR, anyNz}.
+// Avoids O(S^2) redundant reads on deep MSAs (WARP & KITE review).
 __global__ void __launch_bounds__(256)
-norm_and_init_q_k(
-    float* __restrict__ Scomb,         // [S, 2*D]
-    const float* __restrict__ rowNorm2,// [2, S]
-    float* __restrict__ Q0,            // [S, R]
-    int S, int D, int R, unsigned* pvOvf) {
-  const int s = (int)blockIdx.x;
+reduce_norm_scales_k(
+    const float* __restrict__ rowNorm2,  // [2, S]
+    float* __restrict__ scales,          // [3]: invL, invR, anyNz (1.0f if nonzero else 0.0f)
+    int S, unsigned* pvOvf) {
   const int tid = (int)threadIdx.x;
-
-  // Deterministic global sum of rowNorm2[0..S-1] and rowNorm2[S..2S-1]
   float sumL = 0.0f, sumR = 0.0f;
   for (int i = tid; i < S; i += 256) {
     sumL += rowNorm2[i];
@@ -139,19 +154,28 @@ norm_and_init_q_k(
       vr += __shfl_xor_sync(0xffu, vr, off);
     }
     if (tid == 0) {
-      smL[0] = vl;
-      smR[0] = vr;
+      const bool bad = !isfinite(vl) || !isfinite(vr);
+      if (bad && pvOvf) atomicExch(pvOvf, 1u);
+      scales[0] = bad ? NAN : ((vl > 1e-30f) ? rsqrtf(vl) : 0.0f);
+      scales[1] = bad ? NAN : ((vr > 1e-30f) ? rsqrtf(vr) : 0.0f);
+      scales[2] = (bad || vl > 1e-30f || vr > 1e-30f) ? 1.0f : 0.0f;
     }
   }
-  __syncthreads();
+}
 
-  const float totL = smL[0];
-  const float totR = smR[0];
-  const bool bad = !isfinite(totL) || !isfinite(totR);
-  if (bad && s == 0 && tid == 0 && pvOvf) atomicExch(pvOvf, 1u);
-
-  const float invL = bad ? NAN : ((totL > 1e-30f) ? rsqrtf(totL) : 0.0f);
-  const float invR = bad ? NAN : ((totR > 1e-30f) ? rsqrtf(totR) : 0.0f);
+// Kernel 2b: Apply global Frobenius normalization to Scomb[S, 2*D] and fold into Q0[S, R].
+// Flags pvOvf=1 if any nonzero Scomb row cancels to zero in the 2nd fold (KITE Case 1).
+__global__ void __launch_bounds__(256)
+norm_and_init_q_k(
+    float* __restrict__ Scomb,          // [S, 2*D]
+    const float* __restrict__ rowNorm2, // [2, S]
+    const float* __restrict__ scales,   // [3]: invL, invR, anyNz
+    float* __restrict__ Q0,             // [S, R]
+    int S, int D, int R, unsigned* pvOvf) {
+  const int s = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const float invL = scales[0];
+  const float invR = scales[1];
 
   float* rowS = Scomb + (size_t)s * (2 * D);
   for (int b = tid; b < D; b += 256) {
@@ -160,15 +184,31 @@ norm_and_init_q_k(
   }
   __syncthreads();
 
-  // Fold normalized Scomb[s, 0..2D-1] -> Q0[s, 0..R-1] deterministically
+  // Fold normalized Scomb[s, 0..2D-1] -> Q0[s, 0..R-1] deterministically & track row energy
   float* rowQ = Q0 + (size_t)s * R;
   const int twoD = 2 * D;
+  float q_ss = 0.0f;
   for (int c = tid; c < R; c += 256) {
     float acc = 0.0f;
     for (int j = c; j < twoD; j += R) {
       acc += murmur_sign((uint32_t)j, 777u) * rowS[j];
     }
     rowQ[c] = acc;
+    q_ss = fmaf(acc, acc, q_ss);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) q_ss += __shfl_xor_sync(0xffffffffu, q_ss, off);
+  __shared__ float smQ[8];
+  if ((tid & 31) == 0) smQ[tid >> 5] = q_ss;
+  __syncthreads();
+  if (tid < 8) {
+    float v = smQ[tid];
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffu, v, off);
+    if (tid == 0) {
+      const bool sRowNz = (rowNorm2[s] > 0.0f && invL != 0.0f) || (rowNorm2[S + s] > 0.0f && invR != 0.0f);
+      if (sRowNz && !(v > 0.0f) && pvOvf) atomicExch(pvOvf, 1u);
+    }
   }
 }
 
@@ -179,6 +219,7 @@ __global__ void __launch_bounds__(1024)
 chol_inv_r_k(
     float* __restrict__ G,     // [R, R] row-major, overwritten with L (lower triangular)
     float* __restrict__ Linv,  // [R, R] row-major output, lower triangular L^{-1}
+    const float* __restrict__ scales,  // [3]: invL, invR, anyNz
     int R, float shift, unsigned* pvOvf) {
   const int tid  = (int)threadIdx.x;
   const int wid  = tid >> 5;
@@ -213,6 +254,7 @@ chol_inv_r_k(
         smDiag[0] = NAN;
         sZeroOut = 2;
       } else if (!(tr > 1e-24f)) {
+        if (scales && scales[2] > 0.5f && pvOvf) atomicExch(pvOvf, 1u);
         smDiag[0] = 0.0f;
         sZeroOut = 1;
       } else {
@@ -355,6 +397,7 @@ struct WorkspaceViews {
   half*  Rr;        // [R, M]
   float* Scomb;     // [S, 2*D]
   float* rowNorm2;  // [2, S]
+  float* scales;    // [3]: invL, invR, anyNz
   float* Q;         // [S, R]
   float* Y;         // [S, R]
   float* Z;         // [2*D, R]
@@ -378,6 +421,7 @@ inline WorkspaceViews layoutViews(char* base, int S, int M, int R = SUB_R, int D
   v.Rr       = reinterpret_cast<half*>(alloc((size_t)R * M * sizeof(half)));
   v.Scomb    = reinterpret_cast<float*>(alloc((size_t)S * (2 * D) * sizeof(float)));
   v.rowNorm2 = reinterpret_cast<float*>(alloc((size_t)2 * S * sizeof(float)));
+  v.scales   = reinterpret_cast<float*>(alloc(4 * sizeof(float)));
   v.Q        = reinterpret_cast<float*>(alloc((size_t)S * R * sizeof(float)));
   v.Y        = reinterpret_cast<float*>(alloc((size_t)S * R * sizeof(float)));
   v.Z        = reinterpret_cast<float*>(alloc((size_t)(2 * D) * R * sizeof(float)));
@@ -395,9 +439,11 @@ inline cublasStatus_t runSubspaceCore(
     int R = SUB_R, int D = SUB_D, int pi = SUB_PI) {
   const float one = 1.0f, zero = 0.0f;
   // 1. Streaming zero-atomic Murmur3 fold of L & R -> Scomb[S, 2*D] + rowNorm2[2, S]
-  fold_murmur_lr_k<<<dim3((unsigned)S, 2u), 256, 0, stream>>>(L, Rmat, v.Scomb, v.rowNorm2, S, M, D);
-  // 2. Deterministic global norm + fold Scomb -> Q0[S, R]
-  norm_and_init_q_k<<<(unsigned)S, 256, 0, stream>>>(v.Scomb, v.rowNorm2, v.Q, S, D, R, pvOvf);
+  fold_murmur_lr_k<<<dim3((unsigned)S, 2u), 256, 0, stream>>>(L, Rmat, v.Scomb, v.rowNorm2, S, M, D, pvOvf);
+  // 2a. Single-CTA O(S) deterministic reduction -> scales[3] = {invL, invR, anyNz}
+  reduce_norm_scales_k<<<1, 256, 0, stream>>>(v.rowNorm2, v.scales, S, pvOvf);
+  // 2b. Apply global norm + fold Scomb -> Q0[S, R] (checks 2nd-fold cancellation -> pvOvf)
+  norm_and_init_q_k<<<(unsigned)S, 256, 0, stream>>>(v.Scomb, v.rowNorm2, v.scales, v.Q, S, D, R, pvOvf);
 
   // Helper: Shifted CholeskyQR (nPass=1 for intermediate power steps, nPass=2 for final orthonormal Q!)
   // Returns the pointer holding the orthonormalized matrix (either Qbuf or Ybuf).
@@ -411,7 +457,7 @@ inline cublasStatus_t runSubspaceCore(
           cur, CUDA_R_32F, R, cur, CUDA_R_32F, R, &zero,
           v.G, CUDA_R_32F, R, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
       if (st != CUBLAS_STATUS_SUCCESS) return st;
-      chol_inv_r_k<<<1, 1024, 0, stream>>>(v.G, v.Linv, R, shifts[pass], pvOvf);
+      chol_inv_r_k<<<1, 1024, 0, stream>>>(v.G, v.Linv, v.scales, R, shifts[pass], pvOvf);
       st = cublasGemmEx(
           handle, CUBLAS_OP_T, CUBLAS_OP_N, R, S, R, &one,
           v.Linv, CUDA_R_32F, R, cur, CUDA_R_32F, R, &zero,

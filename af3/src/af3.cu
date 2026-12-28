@@ -1361,6 +1361,12 @@ static int foldMain(int argc, char** argv) {
       if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ opmhad64_i8::workKey });
     }
 #endif
+#if LF_OPM_SUBSPACE
+    if (LEVERS.erase(opm_subspace::workKey)) {
+      SCRATCH_ASKED.erase(opm_subspace::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ opm_subspace::workKey });
+    }
+#endif
     if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave, rank 0 folds on alone
       mg::SPLIT = nullptr;
       mg::barrier();

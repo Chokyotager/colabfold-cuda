@@ -13,6 +13,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "opmhad64_i8.cuh"
+#include "opm_subspace.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 #include "../../cpp/featurise/chai_cyclic.h"
 
@@ -2572,9 +2573,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   float* keepFallback = (keep0 && !opmP8 && !fusedOut90 && !fusedOut80) ? opm0::plane(t) : nullptr;
   float* keep80 = (keep0 && fusedOut80) ? opm0::plane(t) : nullptr;
   opmhad64_i8::Plan opmI8{};
+  opm_subspace::Plan opmSub{};
   if constexpr (std::is_same_v<T, half>) {
     if (!opmP8 && !opm8) {
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
+      if (!opmI8.active) {
+        opmSub = opm_subspace::compress(L, R, n, O, S, qlo, qhi, sharded(t));
+      }
     }
   }
   for (int i0 = qlo, bi = 0; i0 < qhi; i0 += bi) {
@@ -2602,9 +2607,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       }
     } else {
       bool done = false;
-      if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
-      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
-                                 L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+      const T* Rop = R;
+      const T* Lop = L;
+      int Sop = S;
+      if constexpr (std::is_same_v<T, half>) {
+        if (opmSub.active) { Rop = opmSub.Rr; Lop = opmSub.Lr; Sop = opmSub.R; }
+        done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, Sop, down, Rop, n * O, Lop + (size_t)i0 * O, n * O, P, n * O, 24);
+      }
+      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, Sop, &down, Rop, cudaType<T>(), n * O,
+                                 Lop + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
     }
     if constexpr (std::is_same_v<T, half>) {
       if (opmP8) {
@@ -5469,6 +5480,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (tight) releaseScratch({ "msaatt.", "opm.",
 #if LF_OPM_HAD64_I8
                               opmhad64_i8::workKey,
+#endif
+#if LF_OPM_SUBSPACE
+                              opm_subspace::workKey,
 #endif
                               "gopm.", "trunk.zBeforeMsa", "trib." });
   onSeam("z_after_msa", t.pair, pairs * t.C);

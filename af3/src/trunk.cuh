@@ -13,6 +13,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "opmhad64_i8.cuh"
+#include "opm_spectral.h"
 #include "../../cpp/featurise/msa_draw.h"
 #include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
@@ -2267,7 +2268,7 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
-                      bool keep0 = false, bool msaLnFree = false, uint8_t* projectedLR = nullptr) {
+                      bool keep0 = false, bool msaLnFree = false, uint8_t* projectedLR = nullptr, int msaBlk = -1) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -2664,6 +2665,39 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
     }
   }
+  const T* Lc = L;
+  const T* Rc = R;
+  int Sc = S;
+  float downC = down;
+  bool opmSpecActive = false;
+#if LF_OPM_SPECTRAL
+  if constexpr (std::is_same_v<T, half>) {
+    if (!opmP8 && !opm8 && !opmI8.active && !sharded(t) &&
+        lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
+      const int rSpec = opm_spectral::targetRank(S, n, O, msaBlk);
+      if (rSpec > 0 && opm_spectral::ready()) {
+        uint8_t* spWork = scratch<uint8_t>("opm.spWork", opm_spectral::workBytes(S, n, rSpec), false);
+        half* spLR = spWork ? scratch<half>("opm.spLR", (size_t)2 * (size_t)rSpec * (size_t)n * (size_t)O, false) : nullptr;
+        if (spWork && spLR) {
+          half* spLc = spLR;
+          half* spRc = spLR + (size_t)rSpec * (size_t)n * (size_t)O;
+          const int shLR = opm_spectral::projShift(S);
+          const float scaleLR = std::ldexp(1.f, -shLR);
+          fl90::PV_HACC_USED = true;
+          CK(opm_spectral::compress(H, STREAM, ccMajor(), L, R, S, n, rSpec, scaleLR,
+                                    spWork, spLc, spRc, fl90::pvOvfDev()));
+          Lc = spLc;
+          Rc = spRc;
+          Sc = rSpec;
+          downC = std::ldexp(down, 2 * shLR);
+          opmSpecActive = true;
+        }
+      }
+    }
+  }
+#else
+  (void)msaBlk;
+#endif
   for (int i0 = qlo, bi = 0; i0 < qhi; i0 += bi) {
     bi = std::min(Bi, qhi - i0);
 #if LF_OPM_HAD64_I8
@@ -2689,9 +2723,11 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       }
     } else {
       bool done = false;
-      if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
-      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
-                                 L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+      if constexpr (std::is_same_v<T, half>) {
+        done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, Sc, downC, Rc, n * O, Lc + (size_t)i0 * O, n * O, P, n * O, 24);
+      }
+      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, Sc, &downC, Rc, cudaType<T>(), n * O,
+                                 Lc + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
     }
     if constexpr (std::is_same_v<T, half>) {
       if (opmP8) {
@@ -2734,7 +2770,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     WITH_PT(t.p16, opmAddK<PT><<<blocks((C & 3) == 0 ? ((size_t)bi * n * (C >> 2)) : ((size_t)bi * n * C)), 256, 0, STREAM>>>(pairBase(t), X, W(pre + ".outputB"), norm, i0, bi, n,
                                                            C, after, 1.f, 0.f, keepFallback));
   }
-  if (keepFallback || keep80) opm0::kept(t, opmI8.active);
+  if (keepFallback || keep80) opm0::kept(t, opmI8.active || opmSpecActive);
 }
 // chai-1's GROUPED outer product (af3-any-model modules.py): x = LN(m); L, R = x Wl, x Wr reshaped
 // [S][n][G][K], times the MSA mask; P[i,j,g,k,l] = sum_s L[s,i,g,k] R[s,j,g,l] - NOT divided by any count;
@@ -3772,7 +3808,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     if (hoist.keep) opm0::begin(t);
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
-                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep, false, projected.lr8);
+                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep, false, projected.lr8, k);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt);
     if (shortPair((size_t)t.n * t.n, t.C) && (sharded(t) || t.Smax > 1024)) {
       releaseScratch({ "opm."
@@ -3819,7 +3855,7 @@ void msaBlock(Trunk& t, int k, bool last) {
         }
       }
     }
-    outerProductMean<T>(t, B + ".outerProductMean", lnUpd, nullptr, "", "", false, msaLnFree);
+    outerProductMean<T>(t, B + ".outerProductMean", lnUpd, nullptr, "", "", false, msaLnFree, nullptr, k);
     stage("msa.opm");
   }
   LEVER_FLOOR -= pairRoom;

@@ -1,0 +1,43 @@
+// opm_spectral.bean - Formal CuBeans Algorithmic Specification for
+// Cross-Covariance Spectral Subspace Compression of Outer Product Mean (LF_OPM_SPECTRAL, sm_75..sm_120a).
+//
+// Discovered by unshackled Stage-1 CuBeans PT-EMC evolution (2,400+ real-data evals on OpenBind-0
+// 2e7z ATP+Mg2+ [ligand-protected] & 1sx3 1,050t dimer, validated on held-out 5lc8 1,334t dimer):
+//   1. Cross-covariance Gram packing rotation (U1, U2) with angle theta = 0.5 * asin(0.5) = 15 deg
+//      (ca = cos(15 deg) = 0.9659258, sb = sin(15 deg) = 0.2588190):
+//        U1[s, j] = ca * L[s, j] + sb * R[s, j]
+//        U2[s, j] = sb * L[s, j] + ca * R[s, j]
+//      so a single symmetric GEMM G = U1 U1^T + U2 U2^T equals
+//        L L^T + R R^T + 0.5 * (L R^T + R L^T)
+//      exactly on stride-4 sampled tokens (guaranteed PSD, aligns the basis Q specifically to
+//      shared L<->R directions that survive the L^T @ R contraction).
+//   2. Mean-preserving deterministic centering G <- (S / tr(G)) * (I - u u^T) G (I - u u^T)
+//      where u = 1 / sqrt(S) is reserved identically as basis vector 0 (zero-atomic deterministic
+//      row/trace reduction).
+//   3. q=2 subspace power iteration Y <- G Y initialized from evenly strided columns of (U1, U2),
+//      orthonormalized via 100% CUDA-Graph-safe blocked 32x32 SMEM Cholesky-QR (no cuSOLVER,
+//      no host sync, 0 B static SMEM, live bitwise pvOvf).
+//   4. Exact power-of-2 Cauchy-Schwarz pre-scaled projection Lc = 2^-shLR * (Q^T L),
+//      Rc = 2^-shLR * (Q^T R) with shLR = ceil(0.5 * log2(S)) (guarantees |Lc| <= max|L| in FP16
+//      for any finite input; contraction GEMM absorbs 2^(2*shLR) in FP32 accumulation), using the
+//      CuBeans-evolved steep per-block rank profile (S=1024: r = [64, 128, 320, 576] for
+//      LF_OPM_SPECTRAL=1 [avg 272 -> 3.76x fewer OPM FLOPs], or [32, 64, 256, 512] for =2),
+//      leaving exact norm[i, j] and opmOut80K / opmOut90 completely unchanged.
+//
+// Production CUDA implementation: af3/src/opm_spectral.h + af3/src/opm_spectral_tu.cu
+// behind opt-in LF_OPM_SPECTRAL=0 (default OFF, --approx + haccAllowed() gated).
+
+bean opm_spectral_gram_pack(
+    L:  f16[M],
+    R:  f16[M],
+    ca: f32[1],
+    sb: f32[1]
+) -> (
+    U1: f16[M],
+    U2: f16[M]
+) {
+  par i in 0..M {
+    U1[i] := f16(f32(L[i]) * ca[0] + f32(R[i]) * sb[0])
+    U2[i] := f16(f32(L[i]) * sb[0] + f32(R[i]) * ca[0])
+  }
+}

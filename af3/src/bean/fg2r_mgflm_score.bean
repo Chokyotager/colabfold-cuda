@@ -1,0 +1,40 @@
+// fg2r_mgflm_score.bean - Stage 0 (Bitter-Lesson-evolved block moment descriptor score)
+// Discovered via 5,000-eval open-ended evolution (evolve_fg2r_screen_bl_v2.py):
+//   score(qb, kb) = 1.10*S_mu + 0.70*B_max + 2.32*sqrt(S_var) + 0.64*S_abs + 0.91*B_mu
+// Zero layer indices, zero human heuristics, zero token merging.
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/mgflm_bean fg2r_mgflm_score.bean
+
+bean fg2r_mgflm_score(
+    Qmu:    f32[H, R, NQB, D],
+    Kmu:    f32[H, R, NB, D],
+    Kvar:   f32[H, R, NB, D],
+    Kamax:  f32[H, R, NB, D],
+    Bmax:   f32[H, NQB, NB],
+    Bmu:    f32[H, NQB, NB],
+    scale:  f32
+) -> (
+    Score:  f32[H, R, NQB, NB]
+) {
+  par h in 0..H {
+    par r in 0..R {
+      par qb in 0..NQB {
+        par kb in 0..NB {
+          let s_mu = tile_fold d in 0..D using Sum {
+            Qmu[h, r, qb, d] * Kmu[h, r, kb, d]
+          }
+          let s_var = tile_fold d in 0..D using Sum {
+            (Qmu[h, r, qb, d] * Qmu[h, r, qb, d]) * Kvar[h, r, kb, d]
+          }
+          let s_abs = tile_fold d in 0..D using Sum {
+            abs(Qmu[h, r, qb, d]) * Kamax[h, r, kb, d]
+          }
+          let sc = scale * scale
+          let sm = s_mu * scale
+          let sv = sqrt(max(0.0, s_var * sc))
+          let sa = s_abs * scale
+          Score[h, r, qb, kb] := 1.10 * sm + 0.70 * Bmax[h, qb, kb] + 2.32 * sv + 0.64 * sa + 0.91 * Bmu[h, qb, kb]
+        }
+      }
+    }
+  }
+}

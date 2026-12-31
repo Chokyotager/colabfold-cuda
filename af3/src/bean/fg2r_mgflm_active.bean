@@ -1,0 +1,39 @@
+// fg2r_mgflm_active.bean - Stage 1 (Exact HMMA on kept BK=32 key tiles)
+// Part of the MGF-LM Block-Screened Dense Grid-Row Attention spec (sm_86).
+// Zero token merging: all N queries & keys retained at full resolution.
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/mgflm_bean fg2r_mgflm_active.bean
+
+bean fg2r_mgflm_active(
+    Q:      f32[H, R, N, D],
+    K:      f32[H, R, M, D],
+    V:      f32[H, R, M, D],
+    B:      f32[H, N, M],
+    Keep:   i32[H, R, NQB, NB],
+    scale:  f32,
+    bq:     i32,
+    bk:     i32
+) -> (
+    Oa:     f32[H, R, N, D],
+    Ma:     f32[H, R, N],
+    La:     f32[H, R, N]
+) {
+  par h in 0..H {
+    par r in 0..R {
+      par q in 0..N {
+        let qb = clamp_idx(floordiv(q, bq), NQB)
+        let (ma, la, ov) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+          let kb = clamp_idx(floordiv(kv, bk), NB)
+          let keep_b = Keep[h, r, qb, kb]
+          let s = contract(Q[h, r, q, :], K[h, r, kv, :]^T) * scale + B[h, q, kv]
+          let sm = mask(keep_b != 0, s, -1e30)
+          (lift_lse(sm), V[h, r, kv, :])
+        }
+        Ma[h, r, q] := ma
+        La[h, r, q] := la
+        par d in 0..D {
+          Oa[h, r, q, d] := ov[d]
+        }
+      }
+    }
+  }
+}

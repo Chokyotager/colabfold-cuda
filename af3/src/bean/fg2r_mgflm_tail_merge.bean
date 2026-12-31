@@ -1,0 +1,45 @@
+// fg2r_mgflm_tail_merge.bean - Stage 2 (1-tile V_mu landmark tail + exact monoid merge + sigmoid gate)
+// Part of the MGF-LM Block-Screened Dense Grid-Row Attention spec (sm_86).
+// Uses per-query mean bias BmuRow[h, q, kb] + log2(cnt[kb]) over all dead key tiles.
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/mgflm_bean fg2r_mgflm_tail_merge.bean
+
+bean fg2r_mgflm_tail_merge(
+    Q:      f32[H, R, N, D],
+    Kmu:    f32[H, R, NB, D],
+    Vmu:    f32[H, R, NB, D],
+    G:      f32[H, R, N, D],
+    BmuRow: f32[H, N, NB],
+    Keep:   i32[H, R, NQB, NB],
+    LogCnt: f32[NB],
+    Oa:     f32[H, R, N, D],
+    Ma:     f32[H, R, N],
+    La:     f32[H, R, N],
+    scale:  f32,
+    bq:     i32
+) -> (
+    Out:    f32[H, R, N, D]
+) {
+  par h in 0..H {
+    par r in 0..R {
+      par q in 0..N {
+        let qb = clamp_idx(floordiv(q, bq), NQB)
+        let (md, ld, od) = tile_fold kb in 0..NB using OnlineSoftmax(D) {
+          let keep_b = Keep[h, r, qb, kb]
+          let sd = contract(Q[h, r, q, :], Kmu[h, r, kb, :]^T) * scale + BmuRow[h, q, kb] + LogCnt[kb]
+          let sdm = mask(keep_b == 0, sd, -1e30)
+          (lift_lse(sdm), Vmu[h, r, kb, :])
+        }
+        let ma = Ma[h, r, q]
+        let la = La[h, r, q]
+        let m = max(ma, md)
+        let wa = exp(ma - m)
+        let wd = exp(md - m)
+        let inv = 1.0 / (la * wa + ld * wd + 1e-20)
+        par d in 0..D {
+          let gate = 1.0 / (1.0 + exp(-G[h, r, q, d]))
+          Out[h, r, q, d] := ((Oa[h, r, q, d] * wa + od[d] * wd) * inv) * gate
+        }
+      }
+    }
+  }
+}

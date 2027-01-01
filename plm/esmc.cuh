@@ -1437,7 +1437,9 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
       const size_t rp = ((rows + 7) / 8) * 8;
       const size_t nQ = rp * (size_t)esmc_i8r::state().maxK;
       const size_t nC = rp * (size_t)esmc_i8r::state().maxN;
-      const size_t sBytes = nQ * sizeof(signed char) + rp * sizeof(float) + nC * sizeof(int);
+      const size_t sBytes = esmc_i8r::scratchNeedBytes("esmc.i8r.q", nQ, sizeof(signed char)) +
+                            esmc_i8r::scratchNeedBytes("esmc.i8r.sx", rp, sizeof(float)) +
+                            esmc_i8r::scratchNeedBytes("esmc.i8r.c32", nC, sizeof(int));
       size_t wNeed = 0;
       if (esmc_i8r::canRunLinear(r.codes, r.scales32, g, (int)rows, in, out, &wNeed) &&
           esmc_i8r::checkRoom(wNeed + sBytes)) {
@@ -1894,7 +1896,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
           const size_t rp = ((R + 7) / 8) * 8;
           const size_t nQ = rp * (size_t)esmc_i8r::state().maxK;
           const size_t nC = rp * (size_t)esmc_i8r::state().maxN;
-          const size_t sBytes = nQ * sizeof(signed char) + rp * sizeof(float) + nC * sizeof(int);
+          const size_t sBytes = esmc_i8r::scratchNeedBytes("esmc.i8r.q", nQ, sizeof(signed char)) +
+                                esmc_i8r::scratchNeedBytes("esmc.i8r.sx", rp, sizeof(float)) +
+                                esmc_i8r::scratchNeedBytes("esmc.i8r.c32", nC, sizeof(int));
           if (esmc_i8r::canRunFfn(r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
                                   (int)R, C, e.ffn, layer, sBytes)) {
             auto* qSc = scratch<signed char>("esmc.i8r.q", nQ, /*fatal=*/false);

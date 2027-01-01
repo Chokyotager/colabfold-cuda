@@ -467,6 +467,14 @@ inline void effectiveDims(int K, int N, int layer, int kind, int& K_eff, int& N_
   }
 }
 
+inline size_t scratchNeedBytes(const char* name, size_t n, size_t elemSize) {
+  const std::string raw = SCRATCH_NS ? (std::string(SCRATCH_NS) + name) : std::string(name);
+  const std::string key = SCRATCH_NS ? raw : heldAs(raw);
+  auto it = SCRATCH.find(key);
+  if (it != SCRATCH.end() && it->second.second >= n * elemSize) return 0;
+  return std::max<size_t>(n, 1) * elemSize;
+}
+
 inline bool checkRoom(size_t needBytes) {
   if (needBytes == 0) return true;
   size_t freeB = 0, totalB = 0;

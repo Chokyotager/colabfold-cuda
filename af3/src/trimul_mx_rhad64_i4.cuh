@@ -50,8 +50,17 @@
 #ifndef LF_TRI_MX_RHAD_2ST
 #define LF_TRI_MX_RHAD_2ST 0
 #endif
+// Opt-in exact k64 group-64 half-scale mode (0 off = default g256 float scale, 1 on).
+// Matches mma.sync.aligned.m16n8k64.s4.s4 K-group granularity 1:1 with zero change to
+// RH64 rotation, clip, rhoProbe, fallback, or kernel launch geometry.
+#ifndef LF_TRI_MX_I4_G64
+#define LF_TRI_MX_I4_G64 0
+#endif
 #if LF_TRI_MX_RHAD_2ST != 0 && LF_TRI_MX_RHAD_2ST != 1
 #error "LF_TRI_MX_RHAD_2ST must be 0 or 1"
+#endif
+#if LF_TRI_MX_I4_G64 != 0 && LF_TRI_MX_I4_G64 != 1
+#error "LF_TRI_MX_I4_G64 must be 0 or 1"
 #endif
 
 namespace trimul_mx_rhad64_i4 {
@@ -62,9 +71,13 @@ constexpr int BK = 256;
 constexpr int ROW_B = BK / 2;                      // 128 B/row (256 INT4)
 constexpr int A_STG = BM * ROW_B;                  // 16,384 B
 constexpr int B_STG = BN * ROW_B;                  // 16,384 B
+#if LF_TRI_MX_I4_G64
+constexpr int S_STG = (BM + BN) * 4 * (int)sizeof(half); // 2,048 B (4x half scales per BK=256)
+#else
 constexpr int S_STG = (BM + BN) * (int)sizeof(float); // 1,024 B
-constexpr int STG_BYTES = A_STG + B_STG + S_STG;   // 33,792 B
-constexpr size_t SMEM_BYTES = 2u * (size_t)STG_BYTES; // 67,584 B (<= 100 KB sm_86, 0 B spills)
+#endif
+constexpr int STG_BYTES = A_STG + B_STG + S_STG;   // 33,792 B (g256) or 34,816 B (g64)
+constexpr size_t SMEM_BYTES = 2u * (size_t)STG_BYTES; // 67,584 B (g256) or 69,632 B (g64)
 
 #if LF_TRI_MX_RHAD_2ST
 static constexpr uint64_t RHAD64_SIGN  = 0x404a3975723d7f16ull;
@@ -334,6 +347,33 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
       uMax = max(uMax, __float_as_uint(v[blk][i]) & 0x7fffffffu);
     }
   }
+#if LF_TRI_MX_I4_G64
+  int nfAny = 0;
+  const int kpU32 = Kpad >> 3;
+  uint32_t* qRow = Q4 + ((size_t)c * (size_t)Npad + (size_t)row) * (size_t)kpU32;
+#pragma unroll
+  for (int blk = 0; blk < 4; ++blk) {
+    uint32_t uBlk = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) uBlk = max(uBlk, __float_as_uint(v[blk][i]) & 0x7fffffffu);
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 4, 8));
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 2, 8));
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 1, 8));
+    const bool nf = (uBlk >= 0x7f800000u);
+    const float mxB = __uint_as_float(uBlk) * clip;
+    const bool okB = (!nf && uBlk > 0x0d800000u && mxB > 0.f && isfinite(mxB));
+    const float scB = okB ? (mxB * (1.f / 7.f)) : 0.f;
+    const bool scFin = !nf && (!okB || isfinite(__half2float(__float2half(scB))));
+    if (!scFin) nfAny = 1;
+    const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
+    if (sub == 0) {
+      half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)row;
+      *sh = scFin ? __float2half(scB) : __float2half(__int_as_float(0x7fc00000));
+    }
+    qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
+  }
+  if (nfAny && sub == 0 && ovf) atomicExch(ovf, 1u);
+#else
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 4, 8));
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 2, 8));
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 1, 8));
@@ -354,6 +394,7 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
   for (int blk = 0; blk < 4; ++blk) {
     qRow[((kBase + blk * 64) >> 3) + sub] = ok ? pack8_s4(v[blk], invSc) : 0u;
   }
+#endif
 #else
   (void)X; (void)Q4; (void)S; (void)ovf; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad; (void)clip; (void)skipIf;
 #endif
@@ -505,6 +546,33 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
     }
     __syncthreads();
   }
+#if LF_TRI_MX_I4_G64
+  int nfAny = 0;
+  const int kpU32 = Kpad >> 3;
+  uint32_t* qRow = Q4 + ((size_t)c * (size_t)Npad + (size_t)gCol) * (size_t)kpU32;
+#pragma unroll
+  for (int blk = 0; blk < 4; ++blk) {
+    uint32_t uBlk = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) uBlk = max(uBlk, __float_as_uint(v[blk][i]) & 0x7fffffffu);
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 4, 8));
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 2, 8));
+    uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 1, 8));
+    const bool nf = (uBlk >= 0x7f800000u);
+    const float mxB = __uint_as_float(uBlk) * clip;
+    const bool okB = (!nf && uBlk > 0x0d800000u && mxB > 0.f && isfinite(mxB));
+    const float scB = okB ? (mxB * (1.f / 7.f)) : 0.f;
+    const bool scFin = !nf && (!okB || isfinite(__half2float(__float2half(scB))));
+    if (!scFin) nfAny = 1;
+    const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
+    if (sub == 0) {
+      half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)gCol;
+      *sh = scFin ? __float2half(scB) : __float2half(__int_as_float(0x7fc00000));
+    }
+    qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
+  }
+  if (nfAny && sub == 0 && ovf) atomicExch(ovf, 1u);
+#else
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 4, 8));
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 2, 8));
   uMax = max(uMax, __shfl_xor_sync(0xffffffffu, uMax, 1, 8));
@@ -525,6 +593,7 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
   for (int blk = 0; blk < 4; ++blk) {
     qRow[((kBase + blk * 64) >> 3) + sub] = ok ? pack8_s4(v[blk], invSc) : 0u;
   }
+#endif
 #else
   (void)X; (void)Q4; (void)S; (void)ovf; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad; (void)clip; (void)skipIf;
 #endif
@@ -700,8 +769,13 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
   const int kpU32 = Kpad >> 3;
   const uint32_t* Ahead = A + ((size_t)c * (size_t)Npad + (size_t)bm) * (size_t)kpU32;
   const uint32_t* Bhead = B + ((size_t)c * (size_t)Npad + (size_t)bn) * (size_t)kpU32;
+#if LF_TRI_MX_I4_G64
+  const half* sAheadH = reinterpret_cast<const half*>(sA) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bm;
+  const half* sBheadH = reinterpret_cast<const half*>(sB) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bn;
+#else
   const float* sAhead = sA + (size_t)c * (size_t)nk * (size_t)Npad + (size_t)bm;
   const float* sBhead = sB + (size_t)c * (size_t)nk * (size_t)Npad + (size_t)bn;
+#endif
   const uint32_t smBase = smAddr(smem);
 
   constexpr int T_PER_ROW = 8;
@@ -723,10 +797,21 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
       cp16(aSm + (uint32_t)(row * ROW_B + sw), Ahead + (size_t)row * (size_t)kpU32 + (size_t)kU);
       cp16(bSm + (uint32_t)(row * ROW_B + sw), Bhead + (size_t)row * (size_t)kpU32 + (size_t)kU);
     }
+#if LF_TRI_MX_I4_G64
+    if (tid < 64) {
+      const int blk = tid >> 4;
+      const int off = (tid & 15) * 8;
+      cp16(sSm + (uint32_t)((blk * 128 + off) * 2),
+           sAheadH + ((size_t)bk * 4u + (size_t)blk) * (size_t)Npad + (size_t)off);
+      cp16(sSm + 1024u + (uint32_t)((blk * 128 + off) * 2),
+           sBheadH + ((size_t)bk * 4u + (size_t)blk) * (size_t)Npad + (size_t)off);
+    }
+#else
     if (tid < 32) {
       cp16(sSm + (uint32_t)(tid * 16), sAhead + (size_t)bk * (size_t)Npad + (size_t)(tid * 4));
       cp16(sSm + 512u + (uint32_t)(tid * 16), sBhead + (size_t)bk * (size_t)Npad + (size_t)(tid * 4));
     }
+#endif
     cpCommit();
   };
 
@@ -746,6 +831,50 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
     const uint32_t sb = smBase + (uint32_t)st * (uint32_t)STG_BYTES;
     const uint32_t aSm = sb;
     const uint32_t bSm = sb + (uint32_t)A_STG;
+#if LF_TRI_MX_I4_G64
+    const half* sAsmH = reinterpret_cast<const half*>(smem + (size_t)st * (size_t)STG_BYTES + (size_t)(A_STG + B_STG));
+    const half* sBsmH = sAsmH + 512;
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      int iAcc[2][8][4] = {};
+      const int kOff = ks * 32;
+      uint32_t ar[2][4];
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const int row = wm * 32 + m * 16 + (lane & 15);
+        const int col = kOff + (lane >> 4) * 16;
+        const int sw = (((row & (T_PER_ROW - 1)) << 4) ^ col);
+        ldsm4(ar[m], aSm + (uint32_t)(row * ROW_B + sw));
+      }
+#pragma unroll
+      for (int n = 0; n < 8; n += 2) {
+        uint32_t br[4];
+        const int row = wn * 64 + n * 8 + bRowL;
+        const int col = kOff + bC16L * 16;
+        const int sw = (((row & (T_PER_ROW - 1)) << 4) ^ col);
+        ldsm4(br, bSm + (uint32_t)(row * ROW_B + sw));
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+          mmaS4(iAcc[m][n],     ar[m], br[0], br[1]);
+          mmaS4(iAcc[m][n + 1], ar[m], br[2], br[3]);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < 2; ++m) {
+        const float sa0 = __half2float(sAsmH[ks * 128 + wm * 32 + m * 16 + g]);
+        const float sa1 = __half2float(sAsmH[ks * 128 + wm * 32 + m * 16 + g + 8]);
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+          const int bc = ks * 128 + wn * 64 + n * 8 + tig * 2;
+          const float sb0 = __half2float(sBsmH[bc]), sb1 = __half2float(sBsmH[bc + 1]);
+          acc[m][n][0] = fmaf((float)iAcc[m][n][0], sa0 * sb0, acc[m][n][0]);
+          acc[m][n][1] = fmaf((float)iAcc[m][n][1], sa0 * sb1, acc[m][n][1]);
+          acc[m][n][2] = fmaf((float)iAcc[m][n][2], sa1 * sb0, acc[m][n][2]);
+          acc[m][n][3] = fmaf((float)iAcc[m][n][3], sa1 * sb1, acc[m][n][3]);
+        }
+      }
+    }
+#else
     const float* sAsm = reinterpret_cast<const float*>(smem + (size_t)st * (size_t)STG_BYTES + (size_t)(A_STG + B_STG));
     const float* sBsm = sAsm + 128;
 
@@ -789,6 +918,7 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
         acc[m][n][3] = fmaf((float)iAcc[m][n][3], sa1 * sb1, acc[m][n][3]);
       }
     }
+#endif
   }
   cpWait<0>();
   bool bad = false;
@@ -903,7 +1033,7 @@ inline bool ready() {
 }
 
 inline int chunkOf(int C, int np = 0) {
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_M0 && !LF_TRI_MX_I4_G64
   if (C <= 128 && np > 0 && np <= 1536) {
     return C;
   }
@@ -922,9 +1052,14 @@ inline size_t scratchBytes(int np, int C) {
   const size_t nPad = (size_t)((np + 127) & ~127);
   const size_t kPad = (size_t)((np + 255) & ~255);
   const size_t nk = kPad >> 8;
+#if LF_TRI_MX_I4_G64
+  const size_t scBytes = align256(cc * nk * 4u * nPad * sizeof(half));
+#else
+  const size_t scBytes = align256(cc * nk * nPad * sizeof(float));
+#endif
   return align256((cc * nPad * kPad) >> 1) + align256((cc * nPad * kPad) >> 1) +
-         align256(cc * nk * nPad * sizeof(float)) + align256(cc * nk * nPad * sizeof(float))
-#if LF_TRI_MX_I4_M0
+         scBytes + scBytes
+#if LF_TRI_MX_I4_M0 && !LF_TRI_MX_I4_G64
          + 256u + 256u * sizeof(float) + 256u
 #endif
          ;
@@ -955,9 +1090,14 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   size_t off = 0;
   uint32_t* dAq = reinterpret_cast<uint32_t*>(ws + off); off += align256(((size_t)cChunk * (size_t)nPad * (size_t)kPad) >> 1);
   uint32_t* dBq = reinterpret_cast<uint32_t*>(ws + off); off += align256(((size_t)cChunk * (size_t)nPad * (size_t)kPad) >> 1);
-  float*    dSA = reinterpret_cast<float*>(ws + off);    off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
-  float*    dSB = reinterpret_cast<float*>(ws + off);    off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_G64
+  const size_t scBytes = align256((size_t)cChunk * (size_t)nk * 4u * (size_t)nPad * sizeof(half));
+#else
+  const size_t scBytes = align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
+#endif
+  float*    dSA = reinterpret_cast<float*>(ws + off);    off += scBytes;
+  float*    dSB = reinterpret_cast<float*>(ws + off);    off += scBytes;
+#if LF_TRI_MX_I4_M0 && !LF_TRI_MX_I4_G64
   float*   dNorm = reinterpret_cast<float*>(ws + off);   off += 256u * sizeof(float);
   uint8_t* dNF   = reinterpret_cast<uint8_t*>(ws + off); off += 256u;
   uint8_t* dDead = reinterpret_cast<uint8_t*>(ws + off);
@@ -998,7 +1138,7 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
 #endif
       );
     }
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_M0 && !LF_TRI_MX_I4_G64
     if (useM0
 #if defined(LF_TRI_JLM0) && LF_TRI_JLM0
         && !dc
@@ -1015,9 +1155,15 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
         useM0 ? dDead : nullptr,
 #endif
         skipIf);
-#elif defined(LF_TRI_JLM0) && LF_TRI_JLM0
+#elif LF_TRI_MX_I4_M0 || (defined(LF_TRI_JLM0) && LF_TRI_JLM0)
     triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
-        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, dc, skipIf);
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha,
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+        dc,
+#else
+        nullptr,
+#endif
+        skipIf);
 #else
     triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, skipIf);

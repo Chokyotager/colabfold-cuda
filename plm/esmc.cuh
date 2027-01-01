@@ -15,6 +15,7 @@
 #include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
+#include "esmc_i8r.cuh"           // (opt-in LF_ESMC_I8R / LF_ESMC_I8R_COMPACT, default off)
 
 #ifndef PLM_ESMC_OPT
 #define PLM_ESMC_OPT 1
@@ -1417,8 +1418,19 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
     if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
-    __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+    if (esmc_i8r::state().enabled && rows > 0 && rows <= 65535 &&
+        esmc_i8r::canRunGemm(in, out, r.codes)) {
+      const size_t rp = ((rows + 7) / 8) * 8;
+      auto* qSc = scratch<signed char>("esmc.i8r.q", rp * (size_t)esmc_i8r::state().maxK);
+      auto* sxSc = scratch<float>("esmc.i8r.sx", rp);
+      auto* c32Sc = scratch<int>("esmc.i8r.c32", rp * (size_t)esmc_i8r::state().maxN);
+      if (esmc_i8r::runGemm(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
+                            esmc_i8r::state().curLayer, w, qSc, sxSc, c32Sc)) {
+        return;
+      }
+    }
+    __half* w16 = scratch<__half>("tower.w16", r.elements);
     expandColumnsInt8(r.codes, r.scales32, w16, in, out, g);
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1635,6 +1647,12 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   if (R == 0) return;
   bool useHalf = FAST && !bf16;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
+  if (useHalf && !fp8) {
+    esmc_i8r::active(e.layers, e.ffn);
+    esmc_i8r::state().curLayer = layer;
+    esmc_i8r::state().maxK = std::max(C, e.ffn);
+    esmc_i8r::state().maxN = std::max(3 * C, 2 * e.ffn);
+  }
   const bool segmented = (LF_ESMC_CHAIN_FLASH || forceChainFlash) && chainRuns && !chainRuns->empty();
   const bool flashFits = esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
   const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
@@ -1843,7 +1861,8 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     if (fusedGlu) towerGemmFp8(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, true);
     else towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
     half* gh = scratch<half>("esmc.gh", R * e.ffn);
-    if (!fusedGlu) swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
+    if (!fusedGlu && !esmc_i8r::fusedReadyFor(layer))
+      swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
     towerGemmPre(gh, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
   } else if (bf16) {
     float* h = scratch<float>("esmc.h", R * 2 * e.ffn);

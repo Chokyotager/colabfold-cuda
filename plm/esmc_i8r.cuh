@@ -1,15 +1,26 @@
 // plm/esmc_i8r.cuh - Opt-in approximate RHad64 INT8 (IMMA.16832) direct-from-resident-codes GEMM path
 // for ESM-C (sm_80/sm_86, and optional on other Ampere+ cards where TOWER_FP8 is off).
 //
-// Two independently switchable runtime env flags (both default OFF; zero behavior change when unset):
+// Build-time opt-in (default OFF -> zero new device code, zero env dependence):
+//   -DLF_ESMC_I8R_BUILD=1
+//
+// Two independently switchable runtime env flags when built with LF_ESMC_I8R_BUILD=1 (both default OFF):
 //   LF_ESMC_I8R=1                   Enable RHad64 + per-row symmetric INT8 IMMA.16832 + fused fc1->SwiGLU->RHad64->I8
 //                                   (eliminates expandColumnsInt8V16K; approximate).
 //   LF_ESMC_I8R_COMPACT=<mask.bin>  With LF_ESMC_I8R=1, load a frozen uint8[layers, ffn] static dead-channel mask
 //                                   (1=dead) and physically compact L00..L26 fc1/fc2 to align64(alive) dense GEMMs.
+// Test-only control (when built with LF_ESMC_I8R_BUILD=1):
+//   LF_ESMC_I8R_DECLINE_FC2=<layer> Force the upfront FFN decision to decline FC2 on <layer> (or -1 for all layers)
+//                                   so fallback control tests can verify the ordinary fc1->swiglu->fc2 path runs intact.
 //
 // Formal CuBeans .bean specs: CuBeans/pfkernels/esmc_fc1_swiglu_compact.bean & esmc_fc2_imma_res.bean.
 // Note: 4-bit (IMMA.16864) is intentionally excluded and kept separate.
 #pragma once
+#ifndef LF_ESMC_I8R_BUILD
+#define LF_ESMC_I8R_BUILD 0
+#endif
+
+#if LF_ESMC_I8R_BUILD
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
@@ -26,7 +37,6 @@ namespace esmc_i8r {
 
 // Deterministic 64-element sign table for RHad64 (fixed seed -> 0-byte repeat determinism).
 __device__ __forceinline__ float rhadSign(int i) {
-  // SplitMix64 hash of index 0..63 with fixed seed 0x9e3779b97f4a7c15ULL (no global memory load!)
   unsigned long long z = 0x9e3779b97f4a7c15ULL + (unsigned long long)(i + 1) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
@@ -106,9 +116,11 @@ __global__ void rotQuantActRowK(const __half* __restrict__ X, signed char* __res
 #endif
 
 // Fused fc1 epilogue + SwiGLU + RHad64 + symmetric INT8 row quantizer (eliminates h_2ffn write/read & swigluK).
-__global__ void fusedFc1SwigluRotQuantK(const int* __restrict__ C1, const float* __restrict__ SX1,
-                                        const float* __restrict__ SW1, signed char* __restrict__ Q2,
-                                        float* __restrict__ SX2, int R, int Rp, int F_eff)
+// Updates SX[row] in place using a single restrict-qualified pointer: every thread reads sx1 before __syncthreads(),
+// and thread 0 writes the new scale after __syncthreads().
+__global__ void fusedFc1SwigluRotQuantK(const int* __restrict__ C1, const float* __restrict__ SW1,
+                                        signed char* __restrict__ Q2, float* __restrict__ SX,
+                                        int R, int Rp, int F_eff)
 #if LF_OWN(0)
 {
   const int row = blockIdx.x;
@@ -117,13 +129,13 @@ __global__ void fusedFc1SwigluRotQuantK(const int* __restrict__ C1, const float*
     int4* q4 = reinterpret_cast<int4*>(Q2 + (size_t)row * F_eff);
     const int f16 = F_eff >> 4;
     for (int i = threadIdx.x; i < f16; i += blockDim.x) q4[i] = make_int4(0, 0, 0, 0);
-    if (threadIdx.x == 0) SX2[row] = 0.f;
+    if (threadIdx.x == 0) SX[row] = 0.f;
     return;
   }
   extern __shared__ __half sm_i8r[];
   const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
   const int nb = F_eff >> 6;
-  const float sx1 = SX1[row];
+  const float sx1 = SX[row];
   const float s0 = rhadSign(lane), s1 = rhadSign(lane + 32);
   const int* cr = C1 + (size_t)row * (2 * F_eff);
   float mx = 0.f;
@@ -152,7 +164,7 @@ __global__ void fusedFc1SwigluRotQuantK(const int* __restrict__ C1, const float*
   gmx = __shfl_sync(0xffffffffu, gmx, 0);
   const float sc = (gmx > 0.f && isfinite(gmx)) ? (gmx * (1.f / 127.f)) : 1.f;
   const float isc = (gmx > 0.f && isfinite(gmx)) ? (127.f / gmx) : 0.f;
-  if (threadIdx.x == 0) SX2[row] = sc;
+  if (threadIdx.x == 0) SX[row] = sc;
   char4* qr = reinterpret_cast<char4*>(Q2 + (size_t)row * F_eff);
   const int f4 = F_eff >> 2;
   for (int i = threadIdx.x; i < f4; i += blockDim.x) {
@@ -254,13 +266,37 @@ __global__ void i8rEpiV4K(const int* __restrict__ C, const float* __restrict__ S
 ;
 #endif
 
+struct WKey {
+  int dev = -1;
+  const signed char* codes = nullptr;
+  const float* scales = nullptr;
+  int K = 0, N = 0, grp = 0, layer = -1, kind = 0;  // kind: 0=linear, 1=fc1, 2=fc2
+  bool operator==(const WKey& o) const {
+    return dev == o.dev && codes == o.codes && scales == o.scales &&
+           K == o.K && N == o.N && grp == o.grp && layer == o.layer && kind == o.kind;
+  }
+};
+
+struct WKeyHash {
+  size_t operator()(const WKey& k) const {
+    size_t h = (size_t)k.dev * 1315423911u;
+    h ^= (size_t)(uintptr_t)k.codes + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= (size_t)(uintptr_t)k.scales + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= (size_t)k.K * 2654435761u ^ ((size_t)k.N * 2246822519u) ^ ((size_t)k.grp * 3266489917u);
+    h ^= (size_t)(k.layer + 17) * 668265263u ^ ((size_t)k.kind * 374761393u);
+    return h;
+  }
+};
+
 struct WEntry {
+  int dev = -1;
   signed char* w_nk = nullptr;
   float* sw = nullptr;
   int K_eff = 0, N_eff = 0;
 };
 
 struct LayerComp {
+  int dev = -1;
   int F_kept = 0;
   int* idx_dev = nullptr;
 };
@@ -269,12 +305,13 @@ struct State {
   bool inited = false;
   bool enabled = false;
   bool compact = false;
+  bool declineFc2Set = false;
+  int declineFc2Layer = -2;  // -2=off, -1=all layers, >=0=specific layer
+  int boundDev = -1;
   int compactLayers = 0;
   int compactFfn = 0;
   std::vector<LayerComp> lcomp;
-  std::unordered_map<const signed char*, WEntry> wcache;
-  int fusedLayer = -1;
-  int fusedFeff = 0;
+  std::unordered_map<WKey, WEntry, WKeyHash> wcache;
   int curLayer = -1;
   int maxK = 0;
   int maxN = 0;
@@ -286,18 +323,73 @@ inline State& state() {
   return s;
 }
 
+inline int curDevice() {
+  int d = 0;
+  return (cudaGetDevice(&d) == cudaSuccess) ? d : -1;
+}
+
+// Release all cached packed weights and compact indices on their owning device.
+inline void reset() {
+  State& st = state();
+  const int prevDev = curDevice();
+  for (auto& kv : st.wcache) {
+    if (kv.second.dev >= 0 && kv.second.dev != prevDev) cudaSetDevice(kv.second.dev);
+    if (kv.second.w_nk) cudaFree(kv.second.w_nk);
+    if (kv.second.sw) cudaFree(kv.second.sw);
+  }
+  st.wcache.clear();
+  for (auto& lc : st.lcomp) {
+    if (lc.idx_dev) {
+      if (lc.dev >= 0 && lc.dev != prevDev) cudaSetDevice(lc.dev);
+      cudaFree(lc.idx_dev);
+      lc.idx_dev = nullptr;
+    }
+    lc.F_kept = 0;
+    lc.dev = -1;
+  }
+  st.lcomp.clear();
+  if (prevDev >= 0) cudaSetDevice(prevDev);
+  st.inited = false;
+  st.enabled = false;
+  st.compact = false;
+  st.declineFc2Set = false;
+  st.declineFc2Layer = -2;
+  st.boundDev = -1;
+  st.compactLayers = 0;
+  st.compactFfn = 0;
+  st.curLayer = -1;
+  st.maxK = 0;
+  st.maxN = 0;
+  st.logged = false;
+}
+
 inline void ensureInit(int layers, int ffn) {
   State& st = state();
+  const int dev = curDevice();
+  // If device or model geometry changed without an intervening reset(), drop stale cache safely.
+  if (st.inited && (st.boundDev != dev || (st.compact && (st.compactLayers != layers || st.compactFfn != ffn)))) {
+    reset();
+  }
   if (st.inited) return;
   st.inited = true;
+  st.boundDev = dev;
+  static bool hookInstalled = false;
+  if (!hookInstalled) {
+    hookInstalled = true;
+    FORGET_HOOKS.push_back([] { esmc_i8r::reset(); });
+  }
   const char* ev = getenv("LF_ESMC_I8R");
   if (!ev || !ev[0] || ev[0] == '0') return;
-  // Works on sm_80/sm_86 (and any sm_80+ where TOWER_FP8 is off).
   if (ccOf() < 80) {
     fprintf(stderr, "LF_ESMC_I8R: requires sm_80+ (found sm_%d), staying on stock path\n", ccOf());
     return;
   }
   st.enabled = true;
+  if (const char* dv = getenv("LF_ESMC_I8R_DECLINE_FC2"); dv && dv[0]) {
+    st.declineFc2Set = true;
+    st.declineFc2Layer = atoi(dv);
+    fprintf(stderr, "LF_ESMC_I8R_DECLINE_FC2: forcing FC2 decline on layer %d\n", st.declineFc2Layer);
+  }
   if (const char* mp = getenv("LF_ESMC_I8R_COMPACT"); mp && mp[0]) {
     FILE* f = fopen(mp, "rb");
     if (!f) { fprintf(stderr, "LF_ESMC_I8R_COMPACT: cannot open %s\n", mp); lfExit(1); }
@@ -331,6 +423,7 @@ inline void ensureInit(int layers, int ffn) {
       if (k64 > 0 && k64 < ffn) {
         for (int c = 0; c < ffn && (int)alive.size() < k64; ++c)
           if (mask[(size_t)l * ffn + c] != 0) alive.push_back(c);
+        st.lcomp[l].dev = dev;
         st.lcomp[l].F_kept = k64;
         CK(cudaMalloc(&st.lcomp[l].idx_dev, (size_t)k64 * sizeof(int)));
         CK(cudaMemcpy(st.lcomp[l].idx_dev, alive.data(), (size_t)k64 * sizeof(int), cudaMemcpyHostToDevice));
@@ -350,97 +443,142 @@ inline bool active(int layers, int ffn) {
   return state().enabled;
 }
 
-inline bool canRunGemm(int K, int N, const signed char* q) {
+inline WKey makeKey(const signed char* q, const float* sc, int g, int K, int N, int layer, int kind) {
+  WKey k;
+  k.dev = curDevice();
+  k.codes = q;
+  k.scales = sc;
+  k.K = K;
+  k.N = N;
+  k.grp = g;
+  k.layer = (kind == 0) ? -1 : layer;
+  k.kind = kind;
+  return k;
+}
+
+inline void effectiveDims(int K, int N, int layer, int kind, int& K_eff, int& N_eff,
+                          const int*& kIdx, const int*& nIdx, int& nHalf) {
   State& st = state();
-  if (!st.enabled || (K & 63) != 0 || (N & 3) != 0) return false;
-  if (st.wcache.find(q) != st.wcache.end()) return true;
-  // Require enough free VRAM for the weight copy + safety headroom (1 GB).
+  K_eff = K; N_eff = N; kIdx = nullptr; nIdx = nullptr; nHalf = 0;
+  if (st.compact && layer >= 0 && layer < (int)st.lcomp.size() && st.lcomp[layer].F_kept > 0) {
+    const int fk = st.lcomp[layer].F_kept;
+    if (kind == 1 && N == 2 * st.compactFfn) { N_eff = 2 * fk; nIdx = st.lcomp[layer].idx_dev; nHalf = fk; }
+    else if (kind == 2 && K == st.compactFfn) { K_eff = fk; kIdx = st.lcomp[layer].idx_dev; }
+  }
+}
+
+inline bool checkRoom(size_t needBytes) {
+  if (needBytes == 0) return true;
   size_t freeB = 0, totalB = 0;
   if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) return false;
-  const size_t need = (size_t)K * N + (size_t)N * 4 + (1ULL << 30);
-  if (freeB < need) {
+  const size_t totalNeed = needBytes + (1ULL << 30);  // 1 GB safety headroom
+  if (freeB < totalNeed) {
+    State& st = state();
     if (!st.logged) {
       st.logged = true;
       fprintf(stderr, "LF_ESMC_I8R: insufficient free VRAM (%zu MB < %zu MB), falling back to stock FP16\n",
-              freeB >> 20, need >> 20);
+              freeB >> 20, totalNeed >> 20);
     }
-    st.enabled = false;
     return false;
   }
   return true;
 }
 
-inline const WEntry& getWeight(const signed char* q, const float* sc, int g,
-                               int K, int N, int layer, bool isFc1, bool isFc2, cudaStream_t stream) {
+inline const WEntry& ensureWeight(const WKey& key, const int* kIdx, const int* nIdx, int nHalf,
+                                  int K_eff, int N_eff, cudaStream_t stream) {
   State& st = state();
-  auto it = st.wcache.find(q);
+  auto it = st.wcache.find(key);
   if (it != st.wcache.end()) return it->second;
   WEntry e;
-  e.K_eff = K; e.N_eff = N;
-  const int* kIdx = nullptr;
-  const int* nIdx = nullptr;
-  int nHalf = 0;
-  if (st.compact && layer >= 0 && layer < (int)st.lcomp.size() && st.lcomp[layer].F_kept > 0) {
-    const int fk = st.lcomp[layer].F_kept;
-    if (isFc1 && N == 2 * st.compactFfn) { e.N_eff = 2 * fk; nIdx = st.lcomp[layer].idx_dev; nHalf = fk; }
-    else if (isFc2 && K == st.compactFfn) { e.K_eff = fk; kIdx = st.lcomp[layer].idx_dev; }
-  }
+  e.dev = key.dev;
+  e.K_eff = K_eff;
+  e.N_eff = N_eff;
   CK(cudaMalloc(&e.w_nk, (size_t)e.N_eff * e.K_eff));
   CK(cudaMalloc(&e.sw, (size_t)e.N_eff * sizeof(float)));
   const size_t sm = (size_t)e.K_eff * sizeof(float);
   if (sm > 49152) CK(cudaFuncSetAttribute(rotQuantWNkGatherK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
-  rotQuantWNkGatherK<<<e.N_eff, 256, sm, stream>>>(q, sc, g, e.w_nk, e.sw, K, N, e.K_eff, e.N_eff, kIdx, nIdx, nHalf);
+  rotQuantWNkGatherK<<<e.N_eff, 256, sm, stream>>>(key.codes, key.scales, key.grp, e.w_nk, e.sw,
+                                                   key.K, key.N, e.K_eff, e.N_eff, kIdx, nIdx, nHalf);
   if (!st.logged) {
     st.logged = true;
     fprintf(stderr, "LF_ESMC_I8R: active (approximate RHad64 INT8 IMMA.16832, compact=%d)\n", (int)st.compact);
   }
-  return st.wcache.emplace(q, e).first->second;
+  return st.wcache.emplace(key, e).first->second;
 }
 
-inline bool runGemm(cublasHandle_t H, cudaStream_t stream, const __half* xh,
-                    const signed char* q, const float* sc, int g,
-                    float* Y, int R, int K, int N, float beta, float alpha,
-                    int layer, const std::string& wname,
-                    signed char* qi8Scratch, float* sxScratch, int* ci32Scratch) {
-  if (!canRunGemm(K, N, q)) return false;
-  const bool isFc1 = wname.find("fc1") != std::string::npos;
-  const bool isFc2 = wname.find("fc2") != std::string::npos;
-  const WEntry& we = getWeight(q, sc, g, K, N, layer, isFc1, isFc2, stream);
+// Single upfront check & execution for non-FFN projections (qkv, out).
+inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
+                      const signed char* q, const float* sc, int g,
+                      float* Y, int R, int K, int N, float beta, float alpha,
+                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch) {
+  State& st = state();
+  if (!st.enabled || R <= 0 || R > 65535 || (K & 63) != 0 || (N & 3) != 0) return false;
+  const WKey key = makeKey(q, sc, g, K, N, -1, 0);
+  if (st.wcache.find(key) == st.wcache.end()) {
+    if (!checkRoom((size_t)K * N + (size_t)N * sizeof(float))) return false;
+  }
+  const WEntry& we = ensureWeight(key, nullptr, nullptr, 0, K, N, stream);
   const int Rp = ((R + 7) / 8) * 8;
   const int one = 1, zero = 0;
-  State& st = state();
-
-  if (isFc2 && st.fusedLayer == layer) {
-    const int fEff = st.fusedFeff;
-    st.fusedLayer = -1;
-    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, we.N_eff, Rp, fEff, &one,
-                    we.w_nk, CUDA_R_8I, fEff, qi8Scratch, CUDA_R_8I, fEff, &zero,
-                    ci32Scratch, CUDA_R_32I, we.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    const size_t tot4 = (size_t)R * (size_t)(we.N_eff >> 2);
-    i8rEpiV4K<<<(unsigned)((tot4 + 255) / 256), 256, 0, stream>>>(ci32Scratch, sxScratch, we.sw, Y, R, we.N_eff, alpha, beta);
-    return true;
-  }
-
   const size_t smAct = (size_t)we.K_eff * sizeof(__half);
   rotQuantActRowK<<<Rp, 256, smAct, stream>>>(xh, qi8Scratch, sxScratch, R, Rp, we.K_eff);
   CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, we.N_eff, Rp, we.K_eff, &one,
                   we.w_nk, CUDA_R_8I, we.K_eff, qi8Scratch, CUDA_R_8I, we.K_eff, &zero,
                   ci32Scratch, CUDA_R_32I, we.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-  if (isFc1) {
-    const int fEff = we.N_eff >> 1;
-    const size_t smF = (size_t)fEff * sizeof(__half);
-    fusedFc1SwigluRotQuantK<<<Rp, 256, smF, stream>>>(ci32Scratch, sxScratch, we.sw, qi8Scratch, sxScratch, R, Rp, fEff);
-    st.fusedLayer = layer;
-    st.fusedFeff = fEff;
-    return true;
-  }
   const size_t tot4 = (size_t)R * (size_t)(we.N_eff >> 2);
   i8rEpiV4K<<<(unsigned)((tot4 + 255) / 256), 256, 0, stream>>>(ci32Scratch, sxScratch, we.sw, Y, R, we.N_eff, alpha, beta);
   return true;
 }
 
-inline bool fusedReadyFor(int layer) {
-  return state().enabled && state().fusedLayer == layer;
+// Single upfront decision for BOTH fc1 and fc2: resolves both weights, shapes, alignment, and combined
+// VRAM headroom before running fc1 or skipping swigluK. If declined, writes nothing and returns false so
+// the caller runs the ordinary fc1 -> swigluK -> fc2 pair from the start.
+inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
+                      const signed char* q1, const float* sc1, int g1,
+                      const signed char* q2, const float* sc2, int g2,
+                      float* xOut, int R, int C, int F, float alpha2, float beta2, int layer,
+                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch) {
+  State& st = state();
+  if (!st.enabled || R <= 0 || R > 65535 || C <= 0 || F <= 0) return false;
+  if ((C & 63) != 0 || (F & 63) != 0 || (C & 3) != 0) return false;
+  // Test-only force-decline hook for the second projection (verified before touching fc1 or scratch).
+  if (st.declineFc2Set && (st.declineFc2Layer == -1 || st.declineFc2Layer == layer)) {
+    return false;
+  }
+  const WKey k1 = makeKey(q1, sc1, g1, C, 2 * F, layer, 1);
+  const WKey k2 = makeKey(q2, sc2, g2, F, C, layer, 2);
+  int K1e, N1e, nh1, K2e, N2e, nh2;
+  const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
+  effectiveDims(C, 2 * F, layer, 1, K1e, N1e, kIdx1, nIdx1, nh1);
+  effectiveDims(F, C, layer, 2, K2e, N2e, kIdx2, nIdx2, nh2);
+  if ((N1e & 1) != 0 || (N1e >> 1) != K2e || (K2e & 63) != 0 || (K1e & 63) != 0 || (N2e & 3) != 0) {
+    return false;
+  }
+  size_t need = 0;
+  if (st.wcache.find(k1) == st.wcache.end()) need += (size_t)N1e * K1e + (size_t)N1e * sizeof(float);
+  if (st.wcache.find(k2) == st.wcache.end()) need += (size_t)N2e * K2e + (size_t)N2e * sizeof(float);
+  if (!checkRoom(need)) return false;
+
+  const WEntry& w1 = ensureWeight(k1, kIdx1, nIdx1, nh1, K1e, N1e, stream);
+  const WEntry& w2 = ensureWeight(k2, kIdx2, nIdx2, nh2, K2e, N2e, stream);
+  const int fEff = w1.N_eff >> 1;
+  const int Rp = ((R + 7) / 8) * 8;
+  const int one = 1, zero = 0;
+
+  const size_t smAct = (size_t)w1.K_eff * sizeof(__half);
+  rotQuantActRowK<<<Rp, 256, smAct, stream>>>(xnh, qi8Scratch, sxScratch, R, Rp, w1.K_eff);
+  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, w1.N_eff, Rp, w1.K_eff, &one,
+                  w1.w_nk, CUDA_R_8I, w1.K_eff, qi8Scratch, CUDA_R_8I, w1.K_eff, &zero,
+                  ci32Scratch, CUDA_R_32I, w1.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  const size_t smF = (size_t)fEff * sizeof(__half);
+  fusedFc1SwigluRotQuantK<<<Rp, 256, smF, stream>>>(ci32Scratch, w1.sw, qi8Scratch, sxScratch, R, Rp, fEff);
+  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, w2.N_eff, Rp, fEff, &one,
+                  w2.w_nk, CUDA_R_8I, fEff, qi8Scratch, CUDA_R_8I, fEff, &zero,
+                  ci32Scratch, CUDA_R_32I, w2.N_eff, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  const size_t tot4 = (size_t)R * (size_t)(w2.N_eff >> 2);
+  i8rEpiV4K<<<(unsigned)((tot4 + 255) / 256), 256, 0, stream>>>(ci32Scratch, sxScratch, w2.sw, xOut, R, w2.N_eff, alpha2, beta2);
+  return true;
 }
 
 }  // namespace esmc_i8r
+#endif  // LF_ESMC_I8R_BUILD

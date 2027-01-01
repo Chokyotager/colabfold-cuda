@@ -20,7 +20,28 @@
 #define LF_DIFF_I4_RHAD256 0
 #endif
 
+#if LF_DIFF_I4_RHAD256 && !LF_DIFF_I8_HAD256
+#error "LF_DIFF_I4_RHAD256=1 requires LF_DIFF_I8_HAD256=1"
+#endif
+
 namespace diffi4 {
+
+struct Cfg {
+  int mask = 12;     // default 12 = Up (8) + Down (4) FFN only; bit0=qkvg, bit1=out
+  float clipQ = 0.85f, clipU = 0.80f, clipO = 0.80f, clipD = 0.75f;
+};
+inline const Cfg& cfg() {
+  static const Cfg c = [] {
+    Cfg x;
+    if (const char* s = std::getenv("DIFFI4_MASK")) x.mask = std::atoi(s);
+    if (const char* s = std::getenv("DIFFI4_CLIP_U")) { float v = (float)std::atof(s); if (v > 0.2f && v <= 1.0f) x.clipU = v; }
+    if (const char* s = std::getenv("DIFFI4_CLIP_D")) { float v = (float)std::atof(s); if (v > 0.2f && v <= 1.0f) x.clipD = v; }
+    return x;
+  }();
+  return c;
+}
+
+#if LF_DIFF_I4_RHAD256
 
 #define DI4_DEV __device__ __forceinline__
 
@@ -56,21 +77,6 @@ DI4_DEV void mmaS4(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1
 #else
 DI4_DEV void mmaS4(int (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __trap(); }
 #endif
-
-struct Cfg {
-  int mask = 12;     // default 12 = Up (8) + Down (4) FFN only; bit0=qkvg, bit1=out
-  float clipQ = 0.85f, clipU = 0.80f, clipO = 0.80f, clipD = 0.75f;
-};
-inline const Cfg& cfg() {
-  static const Cfg c = [] {
-    Cfg x;
-    if (const char* s = std::getenv("DIFFI4_MASK")) x.mask = std::atoi(s);
-    if (const char* s = std::getenv("DIFFI4_CLIP_U")) { float v = (float)std::atof(s); if (v > 0.2f && v <= 1.0f) x.clipU = v; }
-    if (const char* s = std::getenv("DIFFI4_CLIP_D")) { float v = (float)std::atof(s); if (v > 0.2f && v <= 1.0f) x.clipD = v; }
-    return x;
-  }();
-  return c;
-}
 
 // One-time weight packer: W [K, N] row-major half -> w4 [N, K/2] signed s4 + wSc [N] (rmx * clipW / 7.5).
 // Applies exact orthonormal H_256 along K (2 passes, 0 B spills, static-safe for ksharded builds).
@@ -468,6 +474,8 @@ inline bool ensureAttrs4() {
   return true;
 }
 
+#endif  // LF_DIFF_I4_RHAD256
+
 inline int shapeBit(int K, int N, bool swiglu) {
   if (K == 768 && N == 3072 && !swiglu) return 1;
   if (K == 768 && N == 768  && !swiglu) return 2;
@@ -487,7 +495,7 @@ inline bool enabledFor(int bit) {
 
 inline bool prepareUpReady(const half* wPtr, int rows, int K, int N, int I) {
 #if LF_DIFF_I4_RHAD256
-  if (!enabledFor(8) || !wPtr || rows < 64 || (K & 255) != 0 || (N & 127) != 0) return false;
+  if (!enabledFor(8) || !wPtr || rows < 64 || !shapeBit(K, N, true) || N != 2 * I) return false;
   if (!ensureAttrs4()) return false;
   auto& cmap = cache4();
   const Key4 key(wPtr, K, N, 1);

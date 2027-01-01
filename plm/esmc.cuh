@@ -1435,12 +1435,20 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
         (in & 63) == 0 && (out & 3) == 0 &&
         w.find("fc1") == std::string::npos && w.find("fc2") == std::string::npos) {
       const size_t rp = ((rows + 7) / 8) * 8;
-      auto* qSc = scratch<signed char>("esmc.i8r.q", rp * (size_t)esmc_i8r::state().maxK);
-      auto* sxSc = scratch<float>("esmc.i8r.sx", rp);
-      auto* c32Sc = scratch<int>("esmc.i8r.c32", rp * (size_t)esmc_i8r::state().maxN);
-      if (esmc_i8r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
-                              qSc, sxSc, c32Sc)) {
-        return;
+      const size_t nQ = rp * (size_t)esmc_i8r::state().maxK;
+      const size_t nC = rp * (size_t)esmc_i8r::state().maxN;
+      const size_t sBytes = nQ * sizeof(signed char) + rp * sizeof(float) + nC * sizeof(int);
+      size_t wNeed = 0;
+      if (esmc_i8r::canRunLinear(r.codes, r.scales32, g, (int)rows, in, out, &wNeed) &&
+          esmc_i8r::checkRoom(wNeed + sBytes)) {
+        auto* qSc = scratch<signed char>("esmc.i8r.q", nQ, /*fatal=*/false);
+        auto* sxSc = qSc ? scratch<float>("esmc.i8r.sx", rp, /*fatal=*/false) : nullptr;
+        auto* c32Sc = sxSc ? scratch<int>("esmc.i8r.c32", nC, /*fatal=*/false) : nullptr;
+        if (qSc && sxSc && c32Sc &&
+            esmc_i8r::runLinear(H, STREAM, xh, r.codes, r.scales32, g, Y, (int)rows, in, out, beta, alpha,
+                                qSc, sxSc, c32Sc, 0)) {
+          return;
+        }
       }
     }
 #endif
@@ -1884,12 +1892,20 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
           const int g1 = (int)((r1.rows + r1.rowBlocks - 1) / r1.rowBlocks);
           const int g2 = (int)((r2.rows + r2.rowBlocks - 1) / r2.rowBlocks);
           const size_t rp = ((R + 7) / 8) * 8;
-          auto* qSc = scratch<signed char>("esmc.i8r.q", rp * (size_t)esmc_i8r::state().maxK);
-          auto* sxSc = scratch<float>("esmc.i8r.sx", rp);
-          auto* c32Sc = scratch<int>("esmc.i8r.c32", rp * (size_t)esmc_i8r::state().maxN);
-          i8rFfnDone = esmc_i8r::tryRunFfn(H, STREAM, xnh, r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
-                                           x, (int)R, C, e.ffn, 1.f / e.residualScale, 1.f, layer,
-                                           qSc, sxSc, c32Sc);
+          const size_t nQ = rp * (size_t)esmc_i8r::state().maxK;
+          const size_t nC = rp * (size_t)esmc_i8r::state().maxN;
+          const size_t sBytes = nQ * sizeof(signed char) + rp * sizeof(float) + nC * sizeof(int);
+          if (esmc_i8r::canRunFfn(r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                  (int)R, C, e.ffn, layer, sBytes)) {
+            auto* qSc = scratch<signed char>("esmc.i8r.q", nQ, /*fatal=*/false);
+            auto* sxSc = qSc ? scratch<float>("esmc.i8r.sx", rp, /*fatal=*/false) : nullptr;
+            auto* c32Sc = sxSc ? scratch<int>("esmc.i8r.c32", nC, /*fatal=*/false) : nullptr;
+            if (qSc && sxSc && c32Sc) {
+              i8rFfnDone = esmc_i8r::tryRunFfn(H, STREAM, xnh, r1.codes, r1.scales32, g1, r2.codes, r2.scales32, g2,
+                                               x, (int)R, C, e.ffn, 1.f / e.residualScale, 1.f, layer,
+                                               qSc, sxSc, c32Sc, 0);
+            }
+          }
         }
       }
     }

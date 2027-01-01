@@ -319,7 +319,7 @@ struct State {
 };
 
 inline State& state() {
-  static State s;
+  static LF_TLS State s;
   return s;
 }
 
@@ -373,7 +373,7 @@ inline void ensureInit(int layers, int ffn) {
   if (st.inited) return;
   st.inited = true;
   st.boundDev = dev;
-  static bool hookInstalled = false;
+  static LF_TLS bool hookInstalled = false;
   if (!hookInstalled) {
     hookInstalled = true;
     FORGET_HOOKS.push_back([] { esmc_i8r::reset(); });
@@ -506,17 +506,28 @@ inline const WEntry& ensureWeight(const WKey& key, const int* kIdx, const int* n
   return st.wcache.emplace(key, e).first->second;
 }
 
-// Single upfront check & execution for non-FFN projections (qkv, out).
-inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
-                      const signed char* q, const float* sc, int g,
-                      float* Y, int R, int K, int N, float beta, float alpha,
-                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch) {
+inline bool canRunLinear(const signed char* q, const float* sc, int g, int R, int K, int N, size_t* needOut = nullptr) {
   State& st = state();
   if (!st.enabled || R <= 0 || R > 65535 || (K & 63) != 0 || (N & 3) != 0) return false;
   const WKey key = makeKey(q, sc, g, K, N, -1, 0);
-  if (st.wcache.find(key) == st.wcache.end()) {
-    if (!checkRoom((size_t)K * N + (size_t)N * sizeof(float))) return false;
-  }
+  size_t need = 0;
+  if (st.wcache.find(key) == st.wcache.end()) need += (size_t)K * N + (size_t)N * sizeof(float);
+  if (needOut) *needOut = need;
+  return true;
+}
+
+// Single upfront check & execution for non-FFN projections (qkv, out).
+// Allocates scratch non-fatally and includes scratch bytes in the VRAM headroom check.
+inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
+                      const signed char* q, const float* sc, int g,
+                      float* Y, int R, int K, int N, float beta, float alpha,
+                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch, size_t scratchBytes = 0) {
+  State& st = state();
+  size_t wNeed = 0;
+  if (!canRunLinear(q, sc, g, R, K, N, &wNeed)) return false;
+  if (!qi8Scratch || !sxScratch || !ci32Scratch) return false;
+  if (!checkRoom(wNeed + scratchBytes)) return false;
+  const WKey key = makeKey(q, sc, g, K, N, -1, 0);
   const WEntry& we = ensureWeight(key, nullptr, nullptr, 0, K, N, stream);
   const int Rp = ((R + 7) / 8) * 8;
   const int one = 1, zero = 0;
@@ -530,35 +541,59 @@ inline bool runLinear(cublasHandle_t H, cudaStream_t stream, const __half* xh,
   return true;
 }
 
-// Single upfront decision for BOTH fc1 and fc2: resolves both weights, shapes, alignment, and combined
-// VRAM headroom before running fc1 or skipping swigluK. If declined, writes nothing and returns false so
-// the caller runs the ordinary fc1 -> swigluK -> fc2 pair from the start.
-inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
-                      const signed char* q1, const float* sc1, int g1,
+// Upfront admission check for BOTH fc1 and fc2 before allocating any scratch or running fc1.
+inline bool canRunFfn(const signed char* q1, const float* sc1, int g1,
                       const signed char* q2, const float* sc2, int g2,
-                      float* xOut, int R, int C, int F, float alpha2, float beta2, int layer,
-                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch) {
+                      int R, int C, int F, int layer, size_t scratchBytes,
+                      WKey* k1Out = nullptr, WKey* k2Out = nullptr,
+                      int* K1eOut = nullptr, int* N1eOut = nullptr, const int** kIdx1Out = nullptr, const int** nIdx1Out = nullptr, int* nh1Out = nullptr,
+                      int* K2eOut = nullptr, int* N2eOut = nullptr, const int** kIdx2Out = nullptr, const int** nIdx2Out = nullptr, int* nh2Out = nullptr) {
   State& st = state();
   if (!st.enabled || R <= 0 || R > 65535 || C <= 0 || F <= 0) return false;
   if ((C & 63) != 0 || (F & 63) != 0 || (C & 3) != 0) return false;
-  // Test-only force-decline hook for the second projection (verified before touching fc1 or scratch).
-  if (st.declineFc2Set && (st.declineFc2Layer == -1 || st.declineFc2Layer == layer)) {
-    return false;
-  }
+  if (st.declineFc2Set && (st.declineFc2Layer == -1 || st.declineFc2Layer == layer)) return false;
   const WKey k1 = makeKey(q1, sc1, g1, C, 2 * F, layer, 1);
   const WKey k2 = makeKey(q2, sc2, g2, F, C, layer, 2);
   int K1e, N1e, nh1, K2e, N2e, nh2;
   const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
   effectiveDims(C, 2 * F, layer, 1, K1e, N1e, kIdx1, nIdx1, nh1);
   effectiveDims(F, C, layer, 2, K2e, N2e, kIdx2, nIdx2, nh2);
-  if ((N1e & 1) != 0 || (N1e >> 1) != K2e || (K2e & 63) != 0 || (K1e & 63) != 0 || (N2e & 3) != 0) {
-    return false;
-  }
-  size_t need = 0;
+  if ((N1e & 1) != 0 || (N1e >> 1) != K2e || (K2e & 63) != 0 || (K1e & 63) != 0 || (N2e & 3) != 0) return false;
+  size_t need = scratchBytes;
   if (st.wcache.find(k1) == st.wcache.end()) need += (size_t)N1e * K1e + (size_t)N1e * sizeof(float);
   if (st.wcache.find(k2) == st.wcache.end()) need += (size_t)N2e * K2e + (size_t)N2e * sizeof(float);
   if (!checkRoom(need)) return false;
+  if (k1Out) *k1Out = k1;
+  if (k2Out) *k2Out = k2;
+  if (K1eOut) *K1eOut = K1e;
+  if (N1eOut) *N1eOut = N1e;
+  if (kIdx1Out) *kIdx1Out = kIdx1;
+  if (nIdx1Out) *nIdx1Out = nIdx1;
+  if (nh1Out) *nh1Out = nh1;
+  if (K2eOut) *K2eOut = K2e;
+  if (N2eOut) *N2eOut = N2e;
+  if (kIdx2Out) *kIdx2Out = kIdx2;
+  if (nIdx2Out) *nIdx2Out = nIdx2;
+  if (nh2Out) *nh2Out = nh2;
+  return true;
+}
 
+// Single upfront decision for BOTH fc1 and fc2: resolves both weights, shapes, alignment, and combined
+// VRAM headroom (including scratch) before running fc1 or skipping swigluK. If declined, writes nothing
+// and returns false so the caller runs the ordinary fc1 -> swigluK -> fc2 pair from the start.
+inline bool tryRunFfn(cublasHandle_t H, cudaStream_t stream, const __half* xnh,
+                      const signed char* q1, const float* sc1, int g1,
+                      const signed char* q2, const float* sc2, int g2,
+                      float* xOut, int R, int C, int F, float alpha2, float beta2, int layer,
+                      signed char* qi8Scratch, float* sxScratch, int* ci32Scratch, size_t scratchBytes = 0) {
+  if (!qi8Scratch || !sxScratch || !ci32Scratch) return false;
+  WKey k1, k2;
+  int K1e, N1e, nh1, K2e, N2e, nh2;
+  const int *kIdx1, *nIdx1, *kIdx2, *nIdx2;
+  if (!canRunFfn(q1, sc1, g1, q2, sc2, g2, R, C, F, layer, scratchBytes,
+                 &k1, &k2, &K1e, &N1e, &kIdx1, &nIdx1, &nh1, &K2e, &N2e, &kIdx2, &nIdx2, &nh2)) {
+    return false;
+  }
   const WEntry& w1 = ensureWeight(k1, kIdx1, nIdx1, nh1, K1e, N1e, stream);
   const WEntry& w2 = ensureWeight(k2, kIdx2, nIdx2, nh2, K2e, N2e, stream);
   const int fEff = w1.N_eff >> 1;

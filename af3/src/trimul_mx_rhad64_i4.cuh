@@ -360,15 +360,17 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
     uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 2, 8));
     uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 1, 8));
     const bool nf = (uBlk >= 0x7f800000u);
+    const bool tiny = uBlk <= 0x0d800000u;
     const float mxB = __uint_as_float(uBlk) * clip;
-    const bool okB = (!nf && uBlk > 0x0d800000u && mxB > 0.f && isfinite(mxB));
-    const float scB = okB ? (mxB * (1.f / 7.f)) : 0.f;
-    const bool scFin = !nf && (!okB || isfinite(__half2float(__float2half(scB))));
+    const bool okB = (!nf && !tiny && mxB > 0.f && isfinite(mxB));
+    const half scB = __float2half(okB ? (mxB * (1.f / 7.f)) : 0.f);
+    const float stored = __half2float(scB);
+    const bool scFin = !nf && (tiny || (stored > 0.f && isfinite(stored)));
     if (!scFin) nfAny = 1;
     const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
     if (sub == 0) {
       half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)row;
-      *sh = scFin ? __float2half(scB) : __float2half(__int_as_float(0x7fc00000));
+      *sh = scFin ? scB : __float2half(__int_as_float(0x7fc00000));
     }
     qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
   }
@@ -559,15 +561,17 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
     uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 2, 8));
     uBlk = max(uBlk, __shfl_xor_sync(0xffffffffu, uBlk, 1, 8));
     const bool nf = (uBlk >= 0x7f800000u);
+    const bool tiny = uBlk <= 0x0d800000u;
     const float mxB = __uint_as_float(uBlk) * clip;
-    const bool okB = (!nf && uBlk > 0x0d800000u && mxB > 0.f && isfinite(mxB));
-    const float scB = okB ? (mxB * (1.f / 7.f)) : 0.f;
-    const bool scFin = !nf && (!okB || isfinite(__half2float(__float2half(scB))));
+    const bool okB = (!nf && !tiny && mxB > 0.f && isfinite(mxB));
+    const half scB = __float2half(okB ? (mxB * (1.f / 7.f)) : 0.f);
+    const float stored = __half2float(scB);
+    const bool scFin = !nf && (tiny || (stored > 0.f && isfinite(stored)));
     if (!scFin) nfAny = 1;
     const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
     if (sub == 0) {
       half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)gCol;
-      *sh = scFin ? __float2half(scB) : __float2half(__int_as_float(0x7fc00000));
+      *sh = scFin ? scB : __float2half(__int_as_float(0x7fc00000));
     }
     qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
   }

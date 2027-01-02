@@ -50,7 +50,7 @@
 #ifndef LF_TRI_MX_RHAD_2ST
 #define LF_TRI_MX_RHAD_2ST 0
 #endif
-// Opt-in exact k64 group-64 half-scale mode (0 off = default g256 float scale, 1 on).
+// Opt-in exact k64 group-64 bf16-scale mode (0 off = default g256 float scale, 1 on).
 // Matches mma.sync.aligned.m16n8k64.s4.s4 K-group granularity 1:1 with zero change to
 // RH64 rotation, clip, rhoProbe, fallback, or kernel launch geometry.
 #ifndef LF_TRI_MX_I4_G64
@@ -72,7 +72,7 @@ constexpr int ROW_B = BK / 2;                      // 128 B/row (256 INT4)
 constexpr int A_STG = BM * ROW_B;                  // 16,384 B
 constexpr int B_STG = BN * ROW_B;                  // 16,384 B
 #if LF_TRI_MX_I4_G64
-constexpr int S_STG = (BM + BN) * 4 * (int)sizeof(half); // 2,048 B (4x half scales per BK=256)
+constexpr int S_STG = (BM + BN) * 4 * (int)sizeof(__nv_bfloat16); // 2,048 B (4x bf16 scales per BK=256)
 #else
 constexpr int S_STG = (BM + BN) * (int)sizeof(float); // 1,024 B
 #endif
@@ -363,14 +363,14 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
     const bool tiny = uBlk <= 0x0d800000u;
     const float mxB = __uint_as_float(uBlk) * clip;
     const bool okB = (!nf && !tiny && mxB > 0.f && isfinite(mxB));
-    const half scB = __float2half(okB ? (mxB * (1.f / 7.f)) : 0.f);
-    const float stored = __half2float(scB);
+    const __nv_bfloat16 scB = __float2bfloat16_rn(okB ? (mxB * (1.f / 7.f)) : 0.f);
+    const float stored = __bfloat162float(scB);
     const bool scFin = !nf && (tiny || (stored > 0.f && isfinite(stored)));
     if (!scFin) nfAny = 1;
     const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
     if (sub == 0) {
-      half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)row;
-      *sh = scFin ? scB : __float2half(__int_as_float(0x7fc00000));
+      __nv_bfloat16* sh = reinterpret_cast<__nv_bfloat16*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)row;
+      *sh = scFin ? scB : __float2bfloat16_rn(__int_as_float(0x7fc00000));
     }
     qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
   }
@@ -564,14 +564,14 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
     const bool tiny = uBlk <= 0x0d800000u;
     const float mxB = __uint_as_float(uBlk) * clip;
     const bool okB = (!nf && !tiny && mxB > 0.f && isfinite(mxB));
-    const half scB = __float2half(okB ? (mxB * (1.f / 7.f)) : 0.f);
-    const float stored = __half2float(scB);
+    const __nv_bfloat16 scB = __float2bfloat16_rn(okB ? (mxB * (1.f / 7.f)) : 0.f);
+    const float stored = __bfloat162float(scB);
     const bool scFin = !nf && (tiny || (stored > 0.f && isfinite(stored)));
     if (!scFin) nfAny = 1;
     const float invB = (okB && scFin) ? (7.f / mxB) : 0.f;
     if (sub == 0) {
-      half* sh = reinterpret_cast<half*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)gCol;
-      *sh = scFin ? scB : __float2half(__int_as_float(0x7fc00000));
+      __nv_bfloat16* sh = reinterpret_cast<__nv_bfloat16*>(S) + (((size_t)c * (size_t)nk + (size_t)kb) * 4u + (size_t)blk) * (size_t)Npad + (size_t)gCol;
+      *sh = scFin ? scB : __float2bfloat16_rn(__int_as_float(0x7fc00000));
     }
     qRow[((kBase + blk * 64) >> 3) + sub] = (okB && scFin) ? pack8_s4(v[blk], invB) : 0u;
   }
@@ -774,8 +774,8 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
   const uint32_t* Ahead = A + ((size_t)c * (size_t)Npad + (size_t)bm) * (size_t)kpU32;
   const uint32_t* Bhead = B + ((size_t)c * (size_t)Npad + (size_t)bn) * (size_t)kpU32;
 #if LF_TRI_MX_I4_G64
-  const half* sAheadH = reinterpret_cast<const half*>(sA) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bm;
-  const half* sBheadH = reinterpret_cast<const half*>(sB) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bn;
+  const __nv_bfloat16* sAheadH = reinterpret_cast<const __nv_bfloat16*>(sA) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bm;
+  const __nv_bfloat16* sBheadH = reinterpret_cast<const __nv_bfloat16*>(sB) + (size_t)c * (size_t)nk * 4u * (size_t)Npad + (size_t)bn;
 #else
   const float* sAhead = sA + (size_t)c * (size_t)nk * (size_t)Npad + (size_t)bm;
   const float* sBhead = sB + (size_t)c * (size_t)nk * (size_t)Npad + (size_t)bn;
@@ -836,8 +836,8 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
     const uint32_t aSm = sb;
     const uint32_t bSm = sb + (uint32_t)A_STG;
 #if LF_TRI_MX_I4_G64
-    const half* sAsmH = reinterpret_cast<const half*>(smem + (size_t)st * (size_t)STG_BYTES + (size_t)(A_STG + B_STG));
-    const half* sBsmH = sAsmH + 512;
+    const __nv_bfloat16* sAsmH = reinterpret_cast<const __nv_bfloat16*>(smem + (size_t)st * (size_t)STG_BYTES + (size_t)(A_STG + B_STG));
+    const __nv_bfloat16* sBsmH = sAsmH + 512;
 #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       int iAcc[2][8][4] = {};
@@ -865,12 +865,12 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
       }
 #pragma unroll
       for (int m = 0; m < 2; ++m) {
-        const float sa0 = __half2float(sAsmH[ks * 128 + wm * 32 + m * 16 + g]);
-        const float sa1 = __half2float(sAsmH[ks * 128 + wm * 32 + m * 16 + g + 8]);
+        const float sa0 = __bfloat162float(sAsmH[ks * 128 + wm * 32 + m * 16 + g]);
+        const float sa1 = __bfloat162float(sAsmH[ks * 128 + wm * 32 + m * 16 + g + 8]);
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
           const int bc = ks * 128 + wn * 64 + n * 8 + tig * 2;
-          const float sb0 = __half2float(sBsmH[bc]), sb1 = __half2float(sBsmH[bc + 1]);
+          const float sb0 = __bfloat162float(sBsmH[bc]), sb1 = __bfloat162float(sBsmH[bc + 1]);
           acc[m][n][0] = fmaf((float)iAcc[m][n][0], sa0 * sb0, acc[m][n][0]);
           acc[m][n][1] = fmaf((float)iAcc[m][n][1], sa0 * sb1, acc[m][n][1]);
           acc[m][n][2] = fmaf((float)iAcc[m][n][2], sa1 * sb0, acc[m][n][2]);
@@ -1057,7 +1057,7 @@ inline size_t scratchBytes(int np, int C) {
   const size_t kPad = (size_t)((np + 255) & ~255);
   const size_t nk = kPad >> 8;
 #if LF_TRI_MX_I4_G64
-  const size_t scBytes = align256(cc * nk * 4u * nPad * sizeof(half));
+  const size_t scBytes = align256(cc * nk * 4u * nPad * sizeof(__nv_bfloat16));
 #else
   const size_t scBytes = align256(cc * nk * nPad * sizeof(float));
 #endif
@@ -1095,7 +1095,7 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   uint32_t* dAq = reinterpret_cast<uint32_t*>(ws + off); off += align256(((size_t)cChunk * (size_t)nPad * (size_t)kPad) >> 1);
   uint32_t* dBq = reinterpret_cast<uint32_t*>(ws + off); off += align256(((size_t)cChunk * (size_t)nPad * (size_t)kPad) >> 1);
 #if LF_TRI_MX_I4_G64
-  const size_t scBytes = align256((size_t)cChunk * (size_t)nk * 4u * (size_t)nPad * sizeof(half));
+  const size_t scBytes = align256((size_t)cChunk * (size_t)nk * 4u * (size_t)nPad * sizeof(__nv_bfloat16));
 #else
   const size_t scBytes = align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
 #endif
